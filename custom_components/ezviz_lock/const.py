@@ -11,7 +11,7 @@ from __future__ import annotations
 
 DOMAIN = "ezviz_lock"
 NAME = "EZVIZ Lock"
-VERSION = "1.9.7"
+VERSION = "2.0.0"
 
 # ---- 配置键 ----
 CONF_APP_KEY = "app_key"
@@ -221,6 +221,16 @@ DEVICE_POLL_INTERVAL_S = 600
 LAN_WATCH_TIMEOUT_S = 180
 LAN_WATCH_GRACE_S = 240
 LAN_WATCH_SCAN_S = 10  # 实体自身轮询间隔，决定状态翻转的发现延迟
+
+# ---- 云端回放/取流健康（拉流脚本的状态快照，见 scripts/ezviz_pull_status.py）----
+# 「云在」只看 device/info 的 status（设备↔云心跳）；回放通道坏了（只回 512x288 提示流）
+# 时它仍然在线。所以视频是否拉得下来由真正去取流的脚本每轮写一份状态 JSON，
+# 集成读它来显示「云通·视频断」并在异常时通知。
+PULL_STATUS_DIR = "logs"                 # <config_dir>/logs/ezviz_pull_sd.json + _cloud.json
+PULL_STATUS_POLL_S = 60                  # 读状态文件的节流（秒）
+# 通知：云断 / 云通但回放异常（HA 持久通知 + 自动发现所有手机 App 推送服务）
+NOTIFY_ENABLE = True
+NOTIFY_MOBILE_PREFIX = "mobile_app_"     # notify.<prefix><设备名>，例如 mobile_app_maa_an10
 # /api/v3/keyValue 返回的 multiPower 里 Status 的取值
 POWER_STATUS_NAMES: dict[str, str] = {
     "0": "未充电",

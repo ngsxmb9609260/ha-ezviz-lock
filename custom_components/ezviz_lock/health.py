@@ -20,6 +20,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -33,10 +34,15 @@ from .const import (
     DEVICE_POLL_INTERVAL_S,
     EVENT_MEMBERS_CHANGED,
     MEMBERS_POLL_INTERVAL_S,
+    NOTIFY_ENABLE,
+    NOTIFY_MOBILE_PREFIX,
     POWER_STATUS_NAMES,
+    PULL_STATUS_DIR,
+    PULL_STATUS_POLL_S,
     STORAGE_KEY,
     STORAGE_VERSION,
 )
+from .pull_health import LANE_LABELS, PullHealth, evaluate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -183,6 +189,8 @@ class LockHealth:
     last_member_change: dict[str, Any] | None = None
     last_update: str | None = None
     last_error: str | None = None
+    # 云端回放/取流健康（来自拉流脚本的状态快照，见 pull_health.py）
+    pull: PullHealth = field(default_factory=PullHealth)
 
 
 class HealthMonitor:
@@ -203,6 +211,11 @@ class HealthMonitor:
         self._last_members = 0.0
         # v1.8.0：device/info 从每轮降到 10 分钟一次（省约 4260 次/天）
         self._last_device = 0.0
+        # v1.9.8：拉流脚本状态快照（云端回放/取流健康）
+        self._pull_dir = Path(getattr(hass.config, "config_dir", "/config")) / PULL_STATUS_DIR
+        self._last_pull = 0.0
+        # 通知状态机的「上一次已通知状态」，避免每轮重复推送；启动首轮只建持久通知不发手机推送
+        self._notify_prev: dict[str, str] = {}
 
     # ---------------------------------------------------------------- 持久化
     async def async_load(self) -> None:
@@ -238,6 +251,10 @@ class HealthMonitor:
             self._last_device = now
             await self._async_refresh_device()
 
+        if now - self._last_pull >= PULL_STATUS_POLL_S:
+            self._last_pull = now
+            await self._async_refresh_pull()
+
         if now - self._last_battery >= BATTERY_POLL_INTERVAL_S:
             self._last_battery = now
             await self._async_refresh_power()
@@ -268,6 +285,124 @@ class HealthMonitor:
         self.data.net_type = info.get("netType")
         self.data.ssid = info.get("ssid")
         self.data.local_address = info.get("localAddress")
+        await self._async_handle_online_notify()
+
+    # ---------------------------------------------------------------- 云端回放健康
+    async def _async_refresh_pull(self) -> None:
+        """读拉流脚本写的状态快照，评估「云端回放」是否正常，并在变化时通知。"""
+        try:
+            health = await self.hass.async_add_executor_job(evaluate, self._pull_dir)
+        except Exception as err:  # noqa: BLE001 - 状态读取失败绝不能影响主链路
+            _LOGGER.debug("健康度：读取拉流状态失败 %s", err)
+            return
+        self.data.pull = health
+        await self._async_handle_pull_notify(health)
+
+    async def _async_handle_online_notify(self) -> None:
+        """云断 / 已恢复：HA 持久通知 + 手机推送（状态翻转才推，避免刷屏）。"""
+        current = "on" if self.data.online else "off"
+        prev = self._notify_prev.get("online")
+        self._notify_prev["online"] = current
+        if current == "off":
+            signal = f"{self.data.signal_pct}%" if self.data.signal_pct is not None else "未知"
+            msg = (
+                f"门锁与萤石云的心跳断了（device/info status=0，每 10 分钟查一次）。"
+                f"断前信号 {signal}，SSID {self.data.ssid or '未知'}。"
+                "离线期间开门记录 / 抓拍 / 录像都不会上报，恢复后会自动补拉。"
+            )
+            await self._async_persistent("ezviz_lock_cloud_down", "门锁云断", msg)
+            if prev == "on":
+                await self._async_push("门锁云断", msg)
+            return
+        if prev == "off":
+            await self._async_persistent("ezviz_lock_cloud_down", None, None)
+            await self._async_push("门锁云已恢复", "门锁重新连上云端，离线期间的开门记录 / 录像会自动补拉。")
+        elif prev is None:
+            # 启动时链路本来就通：清掉上次遗留的持久通知（如果还在）
+            await self._async_persistent("ezviz_lock_cloud_down", None, None)
+
+    async def _async_handle_pull_notify(self, pull: PullHealth) -> None:
+        """云通但视频断（回放异常）/ 已恢复。unknown 不做状态转换，避免误报恢复。"""
+        if pull.state == "unknown":
+            return
+        current = "warn" if pull.state == "warn" else "ok"
+        prev = self._notify_prev.get("pull")
+        self._notify_prev["pull"] = current
+        if current == "warn":
+            msg = self._pull_warn_text(pull)
+            await self._async_persistent("ezviz_lock_video_down", "云端回放异常", msg)
+            if prev == "ok":
+                await self._async_push("云端回放异常", msg)
+            return
+        if prev == "warn":
+            await self._async_persistent("ezviz_lock_video_down", None, None)
+            await self._async_push("云端回放已恢复", "云端回放/取流通道已恢复，待补录像会由定时脚本自动补齐。")
+        elif prev is None:
+            await self._async_persistent("ezviz_lock_video_down", None, None)
+
+    @staticmethod
+    def _pull_warn_text(pull: PullHealth) -> str:
+        bits: list[str] = []
+        if pull.pending:
+            oldest = ""
+            if pull.oldest_ts:
+                try:
+                    oldest = "，最早一段在 " + dt_util.as_local(
+                        dt_util.utc_from_timestamp(pull.oldest_ts)
+                    ).strftime("%m-%d %H:%M")
+                except Exception:  # noqa: BLE001
+                    oldest = ""
+            bits.append(f"待补 {pull.pending} 段录像{oldest}")
+        if pull.consecutive_fail:
+            bits.append(f"连续失败 {pull.consecutive_fail} 轮")
+        if pull.last_error:
+            lane = LANE_LABELS.get(pull.last_error_lane or "", pull.last_error_lane or "")
+            bits.append(f"{lane}最近错误：{pull.last_error}")
+        detail = "；".join(bits) if bits else "拉流通道异常"
+        return (
+            f"门锁云端心跳正常，但回放/取流通道异常：{detail}。"
+            "录像仍在设备 / SD 卡上，通道恢复后定时脚本会自动回补。"
+        )
+
+    async def _async_persistent(
+        self, notification_id: str, title: str | None, message: str | None
+    ) -> None:
+        """创建 / 关闭 HA 持久通知（title=None 表示 dismiss）。"""
+        try:
+            if title is None:
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "dismiss",
+                    {"notification_id": notification_id},
+                    blocking=False,
+                )
+            else:
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "create",
+                    {"notification_id": notification_id, "title": title, "message": message or ""},
+                    blocking=False,
+                )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("健康度：HA 通知 %s 失败 %s", notification_id, err)
+
+    async def _async_push(self, title: str, message: str) -> None:
+        """手机 App 推送：自动发现所有 notify.mobile_app_* 服务，逐个发（失败互不影响）。"""
+        if not NOTIFY_ENABLE:
+            return
+        try:
+            services = self.hass.services.async_services().get("notify", {}) or {}
+            names = [n for n in services if str(n).startswith(NOTIFY_MOBILE_PREFIX)]
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("健康度：枚举推送服务失败 %s", err)
+            return
+        for name in names:
+            try:
+                await self.hass.services.async_call(
+                    "notify", name, {"title": title, "message": message}, blocking=False
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("健康度：手机推送 %s 失败 %s", name, err)
 
     # ---------------------------------------------------------------- 电量
     async def _async_refresh_power(self) -> None:

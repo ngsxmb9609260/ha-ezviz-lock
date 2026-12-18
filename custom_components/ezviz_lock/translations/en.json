@@ -59,7 +59,8 @@
     },
     "binary_sensor": {
       "online": {"name": "Lock online"},
-      "lan_present": {"name": "Lock on LAN"}
+      "lan_present": {"name": "Lock on LAN"},
+      "cloud_video": {"name": "Cloud playback"}
     }
   },
   "services": {

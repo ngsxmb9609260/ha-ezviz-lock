@@ -50,6 +50,7 @@ async def async_setup_entry(
         [
             OnlineBinarySensor(coordinator, entry),
             LanPresentBinarySensor(coordinator, entry),
+            CloudVideoBinarySensor(coordinator, entry),
         ]
     )
 
@@ -87,6 +88,7 @@ class OnlineBinarySensor(CoordinatorEntity[EzvizLockCoordinator], BinarySensorEn
         if data is None:
             return {}
         health = data.health
+        pull = health.pull
         return {
             "signal_pct": health.signal_pct,
             "ssid": health.ssid,
@@ -94,6 +96,17 @@ class OnlineBinarySensor(CoordinatorEntity[EzvizLockCoordinator], BinarySensorEn
             "local_address": health.local_address,
             "last_update": health.last_update,
             "last_error": health.last_error,
+            # 云端回放/取流健康（拉流脚本状态快照）：
+            # 云通 ≠ 视频拉得下来，13-15 号就是 status=1 但回放只回 512x288 提示流
+            "pull_state": pull.state,
+            "pull_pending": pull.pending,
+            "pull_oldest_ts": pull.oldest_ts,
+            "pull_last_ok_ts": pull.last_ok_ts,
+            "pull_last_run_ts": pull.last_run_ts,
+            "pull_last_result": pull.last_result,
+            "pull_last_error": pull.last_error,
+            "pull_consecutive_fail": pull.consecutive_fail,
+            "pull_lanes": pull.to_attrs()["lanes"],
         }
 
 
@@ -150,3 +163,53 @@ class LanPresentBinarySensor(BinarySensorEntity):
         attrs = watcher.snapshot()
         attrs["timeout_s"] = LAN_WATCH_TIMEOUT_S
         return attrs
+
+
+class CloudVideoBinarySensor(CoordinatorEntity[EzvizLockCoordinator], BinarySensorEntity):
+    """云端回放 / 取流是否正常（on=正常，off=异常，unknown 时不可用）。
+
+    数据来自拉流脚本每轮写的状态快照（见 pull_health.py）：
+    有欠账且本轮取流失败、或欠账超过 1 小时、或连续失败 ≥2 轮 → off。
+    不能拿它当「云在」用：它只在「有录像该拉却拉不下来」时才判异常，
+    没有录像可拉（没开门）时保持 on。
+    """
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "cloud_video"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+
+    def __init__(self, coordinator: EzvizLockCoordinator, entry: ConfigEntry) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, coordinator.client.device_serial)},
+            "name": (coordinator.data.device_name if coordinator.data else None) or "EZVIZ 门锁",
+            "manufacturer": "EZVIZ",
+            "model": "Y3000FVX Plus",
+            "serial_number": coordinator.client.device_serial,
+        }
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self.coordinator.client.device_serial}_cloud_video"
+
+    @property
+    def available(self) -> bool:
+        data = self.coordinator.data
+        return bool(data) and data.health.pull.state != "unknown"
+
+    @property
+    def is_on(self) -> bool:
+        data = self.coordinator.data
+        return bool(data) and data.health.pull.state == "ok"
+
+    @property
+    def icon(self) -> str:
+        return "mdi:cloud-check-outline" if self.is_on else "mdi:cloud-alert-outline"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data
+        if data is None:
+            return {}
+        return data.health.pull.to_attrs()

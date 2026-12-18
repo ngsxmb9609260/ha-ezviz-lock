@@ -76,6 +76,16 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+try:  # 同目录的拉流状态上报（缺失时降级为空操作，绝不影响取流）
+    import ezviz_pull_status as pull_status  # type: ignore
+except Exception:  # pragma: no cover - 单脚本部署
+
+    class _NullStatus:
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+
+    pull_status = _NullStatus()
+
 VERSION = "2026-11-13-cloud2"
 DEFAULT_REGION_HOST = "https://open.ys7.com"
 REQUEST_TIMEOUT = 20
@@ -702,7 +712,7 @@ def event_priority(pending: list[dict], state_glob: str, window_s: int) -> list[
         rest, key=lambda s: -int(s["startTime"]))
 
 
-def main() -> int:
+def _main() -> int:
     ap = argparse.ArgumentParser(description="萤石云存储录像(type=3)补录到 HAOS /media")
     ap.add_argument("--dest", default=None, help="目标根目录（HAOS 默认 /media/tpcamera/door-lock）")
     ap.add_argument("--hours", type=int, default=24)
@@ -743,17 +753,20 @@ def main() -> int:
     cred = load_credentials(cfg_arg)
     log(f"设备 {cred['device_serial']}  凭据 {cfg_arg}  目标 {root}  ffmpeg {ffmpeg}")
     if args.check:
+        pull_status.disable()
         try:
             root.mkdir(parents=True, exist_ok=True)
             log("环境自检通过（--check，不取流）")
             return 0
         except OSError as err:
             log(f"环境自检失败：{err}")
+            pull_status.disable()
             return 4
 
     lock = RunLock(root / ".cloud_pull.lock")
     if not args.no_lock and not lock.acquire():
         log("另一个云补录进程正在运行，本轮跳过")
+        pull_status.note(result="busy")
         return 3
     try:
         return _run(args, cred, ffmpeg, root, state_glob)
@@ -808,7 +821,12 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
     stale = [s for s in pending if recently_failed(s)]
     pending = fresh + sorted(stale, key=lambda s: -int(s["startTime"]))
 
+    _oldest = min((int(s["startTime"]) for s in pending), default=None)
+    pull_status.note(segs=len(segs), pending=len(pending),
+                     pending_oldest_ts=(_oldest // 1000 if _oldest else None))
+
     if args.dry_run:
+        pull_status.disable()
         for s in pending:
             t = datetime.fromtimestamp(s["startTime"] / 1000)
             log(f"  待补 {t:%Y-%m-%d %H:%M:%S}  {(api.seg_end(s)-s['startTime'])/1000:.0f}s"
@@ -817,6 +835,7 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
     todo = pending[: args.limit] if args.limit else pending
     if not todo:
         log("没有待补云录像，结束")
+        pull_status.note(result="noop")
         return 0
 
     if args.min_interval > 0 and not args.at and not args.no_throttle:
@@ -831,6 +850,7 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
             if gap < args.min_interval:
                 log(f"距上次云取流 {gap:.0f}s，未到最小间隔 {args.min_interval}s："
                     f"本轮跳过，待补 {len(pending)} 段留待下次")
+                pull_status.note(result="throttled")
                 return 5
     try:
         atomic_write(root / ".cloud_pull_state.json",
@@ -915,10 +935,13 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                     break
                 except ChannelUnavailable as err:
                     log(f"  云回放通道不可用：{err}；整批中止")
+                    pull_status.note(result="abort", error_kind="placeholder",
+                                     error=str(err)[:300])
                     abort = True
                     break
                 except Exception as err:  # noqa: BLE001
                     log(f"  第 {attempt} 次失败：{err}")
+                    pull_status.note(error_kind="other", error=str(err)[:300])
                     out_mp4.unlink(missing_ok=True)
                     if attempt <= args.retry:
                         time.sleep(args.retry_wait * attempt)
@@ -926,6 +949,8 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         if good:
             failures.pop(key, None)
             ok += 1
+            pull_status.mark_ok()
+            pull_status.note(result="ok")
             if idx < len(todo):
                 time.sleep(args.cooldown)
         else:
@@ -937,10 +962,27 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
             log(f"  失败降权记录写入跳过：{err}")
 
     log(f"汇总：成功 {ok} / 失败 {failed}，输出目录 {root}")
+    pull_status.note(failed=failed)
+    if failed and not abort:
+        pull_status.note(result="fail")
     if abort:
         log("结论：云回放通道当前不可用（非脚本故障），稍后低频重试即可")
         return 2
     return 0 if failed == 0 else 1
+
+
+def main() -> int:
+    """入口：带上拉流状态上报（每轮结束把结果写进 /config/logs/ezviz_pull_cloud.json）。"""
+    pull_status.begin("cloud")
+    rc = 1
+    try:
+        rc = _main()
+        return rc
+    except SystemExit as err:
+        pull_status.note(result="env", error_kind="env", error=str(err)[:300])
+        raise
+    finally:
+        pull_status.finish(rc)
 
 
 if __name__ == "__main__":

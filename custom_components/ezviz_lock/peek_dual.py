@@ -51,31 +51,35 @@ def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
 
 
 def _fetch_live_flv(url: str, dest: Path, *, seconds: float, max_bytes: int, timeout: int) -> int:
-    """用标准库拉一小段直播 FLV 落盘，按时间或字节数主动截断。
+    """取一小段实时流落盘（``url`` 为 VTM 中转地址，内容是 MPEG-PS）。
 
-    为什么不让 ffmpeg 直接读 URL：HA core 容器里的 ffmpeg 3.x 连
-    ``rtmp01open.ys7.com:9188`` 会一直卡在 TLS/取流上（实测 70 s 超时），
-    而同容器里的 Python urllib 能正常连（SSH addon 里 curl 同样可以）。
-    所以「网络取流」交给 urllib，「转码拆帧」交给只处理本地文件的 ffmpeg。
+    网络取流与转码分开做：这里只负责把字节抓下来，
+    解码与拆帧交给只处理本地文件的 ffmpeg。
+
+    注意：本函数在 executor 里跑（没有事件循环），所以可以自行 ``asyncio.run``；
+    本模块其余部分也都在 executor 中执行，不会与 HA 主循环冲突。
     """
-    import time
-    import urllib.error
-    import urllib.request
+    import asyncio
 
-    req = urllib.request.Request(url, headers={"User-Agent": "ezviz-ha/1.6"})
-    total = 0
-    started = time.monotonic()
+    from . import vtm_stream
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as fh:
-            while total < max_bytes and time.monotonic() - started < seconds:
-                chunk = resp.read1(16384)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                total += len(chunk)
-    except (OSError, urllib.error.URLError) as err:
-        raise DualPeekError(f"实时流连接失败：{err}") from err
-    return total
+        data = asyncio.run(
+            vtm_stream.async_pull_stream(
+                url,
+                max_seconds=seconds,
+                max_bytes=max_bytes,
+                idle_timeout=timeout,
+            )
+        )
+    except vtm_stream.VtmError as err:
+        raise DualPeekError(f"实时流取流失败：{err}") from err
+    except RuntimeError as err:
+        # 万一被主线程调用（已有运行中的事件循环），给出可诊断的信息
+        raise DualPeekError(f"取流线程环境异常：{err}") from err
+
+    dest.write_bytes(data)
+    return len(data)
 
 
 def _iter_annexb_nals(data: bytes):
@@ -132,6 +136,55 @@ def _to_jpeg(ffmpeg: str, stream: Path, out: Path, timeout: int = 60) -> tuple[i
     return size
 
 
+
+def _probe_video_tracks(ffmpeg: str, path: Path) -> list[tuple[int, int, int]]:
+    """列出视频轨：(序号, 宽, 高)。探测失败返回空列表。"""
+    res = _run(
+        [ffmpeg, "-hide_banner", "-i", str(path), "-f", "null", "-"],
+        60,
+    )
+    tracks: list[tuple[int, int, int]] = []
+    order = 0
+    for line in (res.stderr or "").splitlines():
+        # 只看输入段：ffmpeg 会把输入与输出各打印一遍，输出段要跳过，
+        # 否则同一条轨会被统计两次、序号也对不上。
+        if line.startswith("Output #") or "Stream mapping:" in line:
+            break
+        if "Stream #" not in line or "Video:" not in line:
+            continue
+        match = re.search(r"(\d{2,5})x(\d{2,5})", line)
+        if not match:
+            continue
+        width, height = int(match.group(1)), int(match.group(2))
+        tracks.append((order, width, height))
+        order += 1
+    return tracks
+
+
+def _pick_tracks(tracks: list[tuple[int, int, int]]) -> tuple[int, int]:
+    """按画幅判断上下摄：横向（宽>高）是上摄，竖向是下摄。"""
+    landscape = [t for t in tracks if t[1] > t[2]]
+    portrait = [t for t in tracks if t[2] > t[1]]
+    if not landscape or not portrait:
+        # 画幅分不出来时按出现顺序兜底
+        return tracks[0][0], tracks[1][0]
+    return landscape[0][0], portrait[0][0]
+
+
+def _to_jpeg_from_stream(ffmpeg: str, src: Path, index: int, dest: Path) -> tuple[int, int]:
+    """从指定视频轨解出第一帧存 JPEG，返回分辨率。"""
+    res = _run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "mpeg", "-i", str(src), "-map", f"0:v:{index}",
+         "-frames:v", "1", "-update", "1", str(dest)],
+        90,
+    )
+    if not dest.is_file() or dest.stat().st_size < 10_000:
+        raise DualPeekError(
+            f"第 {index} 路视频截帧失败：{(res.stderr or '')[-160:]}"
+        )
+    return jpeg_size(dest.read_bytes()) or (0, 0)
+
 def extract_dual_frames(
     ffmpeg: str,
     live_url: str,
@@ -153,7 +206,8 @@ def extract_dual_frames(
 
     with tempfile.TemporaryDirectory(prefix="ezviz_peek_") as td:
         work = Path(td)
-        flv = work / "live.flv"
+        flv = work / "live.ps"
+        _ = flv  # 见下方：先抓流落盘，再按码流结构选择拆帧方式
         raw = work / "raw.mkv"
         annexb = work / "raw.h265"
 
@@ -168,9 +222,28 @@ def extract_dual_frames(
             raise DualPeekError(
                 f"实时流只拿到 {fetched} B（设备可能在休眠，或上行带宽不足）"
             )
+
+        # VTM 给的是 MPEG-PS：上下两摄是**各自独立的视频轨**，
+        # 不需要像早期的 FLV 流那样按 NAL 奇偶拆交织。
+        # 直接按分辨率识别哪条轨是上摄（横向）、哪条是下摄（竖向）。
+        tracks = _probe_video_tracks(ffmpeg, flv)
+        if len(tracks) >= 2:
+            up_idx, down_idx = _pick_tracks(tracks)
+            up_size = _to_jpeg_from_stream(ffmpeg, flv, up_idx, work / "f_up.jpg")
+            down_size = _to_jpeg_from_stream(ffmpeg, flv, down_idx, work / "f_down.jpg")
+            out_up.write_bytes((work / "f_up.jpg").read_bytes())
+            out_down.write_bytes((work / "f_down.jpg").read_bytes())
+            return {
+                "frames": 0,
+                "up": up_size,
+                "down": down_size,
+                "up_bytes": out_up.stat().st_size,
+                "down_bytes": out_down.stat().st_size,
+                "raw_bytes": fetched,
+            }
         res = _run(
             [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-             "-i", str(flv), "-t", str(seconds),
+             "-f", "mpeg", "-i", str(flv), "-t", str(seconds),
              "-map", "0:v:0", "-c", "copy", "-f", "matroska", str(raw)],
             60,
         )

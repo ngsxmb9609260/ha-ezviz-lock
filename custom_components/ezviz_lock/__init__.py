@@ -33,8 +33,10 @@ from .const import (
     SERVICE_PEEK,
     VERSION,
 )
+from .app_msg import AppMsgConfigError, load_app_config
 from .coordinator import DoorEvent, EzvizLockCoordinator
 from .lan_watch import LanWatcher
+from .vtm_stream import VtmError, VtmSession
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -223,15 +225,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: EzvizLockConfigEntry) ->
     hass.data.setdefault(DOMAIN, {})
 
     session = async_get_clientsession(hass)
+    config_root = Path(hass.config.config_dir)
+
+    # 取流走 App 的 VTM 中转通道，需要 App 账号配置（与消息通道同源）。
+    # 没有配置时 vtm 为 None，取流能力自动降级，不回退到平台取流接口。
+    vtm: VtmSession | None = None
+    try:
+        app_cfg = await hass.async_add_executor_job(load_app_config, config_root)
+    except AppMsgConfigError as err:
+        _LOGGER.warning("VTM 取流不可用：App 配置读取失败（%s）", err)
+        app_cfg = None
+    if app_cfg:
+        vtm = VtmSession(session, app_cfg)
+
     client = EzvizApiClient(
         session,
         entry.data[CONF_APP_KEY],
         entry.data[CONF_APP_SECRET],
         entry.data[CONF_DEVICE_SERIAL],
         entry.data.get("region_host", DEFAULT_REGION_HOST),
+        vtm=vtm,
     )
-
-    config_root = Path(hass.config.config_dir)
     coordinator = EzvizLockCoordinator(hass, entry, client, config_root)
     await coordinator.async_load_state()
 

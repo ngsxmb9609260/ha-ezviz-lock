@@ -31,6 +31,12 @@ ha-card { overflow: hidden; }
 .hchip.warn b { color: var(--warning-color, #ff9800); }
 .hchip.bad b { color: var(--error-color, #e53935); }
 
+/* 云端回放异常提示条：云通但视频拉不下来时在健康条下方常驻（琥珀色=回放异常，红=云断） */
+.vbanner { margin: -4px 0 12px; padding: 8px 10px; border-radius: 10px; font-size: 13px; line-height: 1.5;
+           background: rgba(255,152,0,.14); border: 1px solid rgba(255,152,0,.45); color: var(--primary-text-color); }
+.vbanner.bad { background: rgba(229,57,53,.10); border-color: rgba(229,57,53,.45); }
+.vbanner[hidden] { display: none; }
+
 .tabs { display: flex; gap: 6px; margin-bottom: 12px; border-bottom: 1px solid var(--divider-color); }
 .tab { padding: 8px 14px; font-size: 14px; color: var(--secondary-text-color); cursor: pointer;
        border: none; background: none; font-family: inherit; border-bottom: 2px solid transparent;
@@ -288,6 +294,8 @@ class EzvizDoorLockPanel extends HTMLElement {
           <span class="hchip" id="h-chg"><ha-icon icon="mdi:power-plug"></ha-icon><b>—</b></span>
           <span class="hchip" id="h-mem"><ha-icon icon="mdi:account-multiple-check"></ha-icon><b>—</b></span>
         </div>
+
+        <div class="vbanner" id="vbanner" hidden></div>
 
         <div class="tabs">
           <button class="tab on" data-tab="open"><ha-icon icon="mdi:door-open" style="--mdc-icon-size:16px"></ha-icon>开门记录<span class="cnt" id="c-open">0</span></button>
@@ -805,14 +813,71 @@ class EzvizDoorLockPanel extends HTMLElement {
     const chg = this._findState(hass, "_power_status");
     const mem = this._findState(hass, "_members");
 
-    // 云端通道：设备与萤石云的心跳（10 分钟一查，慢但抗抖动）
+    // 云端通道：设备与萤石云的心跳（10 分钟一查，慢但抗抖动）。
+    // 心跳通 ≠ 云端视频拉得下来：13-15 号回放通道只回 512x288 提示流的那三天，
+    // device/info 的 status 一直是 1。视频是否正常看 pull_* 属性（拉流脚本状态快照）。
+    const bnr = this.shadowRoot.getElementById("vbanner");
+    let bannerText = "";
+    let bannerCls = "";
+    const fmtTs = (v) => {
+      if (v === null || v === undefined || v === "") return "—";
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) return String(v);
+      const d = new Date(n * 1000);
+      const p = (x) => String(x).padStart(2, "0");
+      return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    };
     if (!on) {
       set("h-on", "—", "");
       setTitle("h-on", "未找到云端在线实体");
     } else {
-      const online = on.state === "on";
-      set("h-on", online ? "云通" : "云断", online ? "ok" : "bad");
-      setTitle("h-on", `云端心跳：${online ? "通" : "断"}（每 10 分钟查一次）`);
+      const a = on.attributes || {};
+      const st = on.state;
+      const ps = a.pull_state || "unknown";
+      const pend = Number(a.pull_pending || 0);
+      const pullLine = (() => {
+        const bits = [
+          ps === "ok" ? "回放通道：正常" : ps === "warn" ? "回放通道：异常" : "回放通道：未知（脚本未上报或状态过期）",
+        ];
+        if (pend > 0) bits.push(`待补 ${pend} 段` + (a.pull_oldest_ts ? `（最早 ${fmtTs(a.pull_oldest_ts)}）` : ""));
+        if (a.pull_last_ok_ts) bits.push(`最近成功取流 ${fmtTs(a.pull_last_ok_ts)}`);
+        if (a.pull_last_run_ts) bits.push(`最近脚本运行 ${fmtTs(a.pull_last_run_ts)}（${a.pull_last_result || "?"}）`);
+        else if (a.pull_last_result) bits.push(`最近结果 ${a.pull_last_result}`);
+        if (a.pull_consecutive_fail) bits.push(`连续失败 ${a.pull_consecutive_fail} 轮`);
+        if (a.pull_last_error) bits.push(`最近错误：${a.pull_last_error}`);
+        return bits.join(" · ");
+      })();
+      if (st === "unavailable" || st === "unknown") {
+        set("h-on", "—", "warn");
+        setTitle("h-on", "云端在线实体暂不可用（集成加载中）");
+      } else if (st !== "on") {
+        set("h-on", "云断", "bad");
+        const bits = ["云端心跳：断（每 10 分钟查一次）"];
+        if (a.last_update) bits.push(`状态更新 ${String(a.last_update).replace("T", " ").slice(5, 16)}`);
+        if (a.last_error) bits.push(`错误：${a.last_error}`);
+        bits.push(pullLine);
+        setTitle("h-on", bits.join(" · "));
+        bannerText = "门锁与萤石云的心跳断了（云断）。离线期间开门记录 / 抓拍 / 录像都不上报，恢复后会自动补拉。";
+        bannerCls = "bad";
+      } else if (ps === "warn") {
+        set("h-on", "云通·视频断", "warn");
+        setTitle("h-on", `云端心跳：通（每 10 分钟查一次） · ${pullLine}`);
+        const detail = [];
+        if (pend > 0) detail.push(`待补 ${pend} 段` + (a.pull_oldest_ts ? `（最早 ${fmtTs(a.pull_oldest_ts)}）` : ""));
+        if (a.pull_consecutive_fail) detail.push(`连续失败 ${a.pull_consecutive_fail} 轮`);
+        if (a.pull_last_error) detail.push(`最近错误：${a.pull_last_error}`);
+        bannerText =
+          `云端回放异常：${detail.join("；") || "取流通道异常"}。` +
+          "云端心跳仍正常；录像还在设备 / SD 卡上，通道恢复后定时脚本会自动回补。";
+      } else {
+        set("h-on", "云通", "ok");
+        setTitle("h-on", `云端心跳：通（每 10 分钟查一次） · ${pullLine}`);
+      }
+    }
+    if (bnr) {
+      bnr.hidden = !bannerText;
+      bnr.className = "vbanner" + (bannerText && bannerCls ? " " + bannerCls : "");
+      bnr.textContent = bannerText;
     }
 
     // 局域网通道：只听门锁自己发的 ARP 探测帧（每 55 秒一帧，秒级，零打扰）

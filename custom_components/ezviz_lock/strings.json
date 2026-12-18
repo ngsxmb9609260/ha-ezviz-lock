@@ -98,6 +98,9 @@
       },
       "lan_present": {
         "name": "门锁在网"
+      },
+      "cloud_video": {
+        "name": "云端回放"
       }
     },
     "button": {

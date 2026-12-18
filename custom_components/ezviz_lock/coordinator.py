@@ -53,6 +53,7 @@ from .health import HealthMonitor, LockHealth, MemberInfo
 from .lan_watch import LanWatcher
 from .hevc_split import SplitError, green_frame_ratio, repair_interleaved_hevc
 from .peek_dual import DualPeekError, extract_dual_frames
+from .vtm_stream import VtmError, async_pull_stream
 from .const import (
     APP_MSG_CONFIG_FILE,
     APP_MSG_LOITER_WINDOW_MS,
@@ -2034,11 +2035,27 @@ class EzvizLockCoordinator(DataUpdateCoordinator[LockData]):
         await self._async_remove_file(str(raw))
         duration = max(3, seconds)
 
-        # ① 原样直拷（不解码），只向设备取一次流
+        # ① 先把码流抓下来落成本地 PS 文件（VTM 是 TCP 私有协议，
+        #    ffmpeg 读不了），再由 ffmpeg 只处理本地文件。
+        fetched = raw.with_name(raw.stem + ".ps")
+        await self._async_remove_file(str(fetched))
+        try:
+            pulled = await async_pull_stream(
+                url,
+                max_seconds=duration + 6,
+                max_bytes=32 * 1024 * 1024,
+                idle_timeout=12,
+            )
+        except VtmError as err:
+            _LOGGER.warning("取流失败：%s", err)
+            return 0
+        await self.hass.async_add_executor_job(fetched.write_bytes, pulled)
+
+        # ② 原样直拷（不解码）成中间件，供后续拆流/转码
         ok = await self._async_run_ffmpeg(
             [
                 self._ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                "-i", url, "-t", str(duration),
+                "-f", "mpeg", "-i", str(fetched), "-t", str(duration),
                 "-map", "0:v:0", "-c", "copy", "-f", "matroska", str(raw),
             ],
             duration + 90,
@@ -2072,6 +2089,7 @@ class EzvizLockCoordinator(DataUpdateCoordinator[LockData]):
                     return 0
         finally:
             await self._async_remove_file(str(raw))
+            await self._async_remove_file(str(fetched))
 
         size = self._file_size(dest)
         if size <= 0:

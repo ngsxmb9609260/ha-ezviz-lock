@@ -30,9 +30,8 @@ from .const import (
     PLAYBACK_PROTOCOL_FLV,
     LIVE_PROTOCOL_HLS,
     LIVE_PROTOCOL_FLV,
-    LIVE_TYPE_PREVIEW,
-    PLAYBACK_TYPE_LOCAL,
 )
+from .vtm_stream import VtmError, VtmSession, async_pull_stream
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -141,8 +140,10 @@ class EzvizApiClient:
         app_secret: str,
         device_serial: str,
         base_url: str,
+        vtm: VtmSession | None = None,
     ) -> None:
         self._session = session
+        self._vtm = vtm
         self._app_key = app_key
         self._app_secret = app_secret
         self._device_serial = device_serial.upper()
@@ -603,32 +604,19 @@ class EzvizApiClient:
         quality: int = 1,
         expire_seconds: int = 3600,
     ) -> str | None:
-        """获取实时直播取流地址（type=1 预览）。
+        """获取实时直播取流地址。
 
-        默认走 FLV：实测 HLS 分片会丢宏块，画面中间横着一条绿带；FLV 是连续流，
-        全程干净（对比见 const.LIVE_PROTOCOL_FLV 的注释）。
-
-        为什么不用回放流：实测这台锁的 SD 回放只给残帧，解码出来只有上部
-        一小条画面，其余全绿。直播流是完整的，所以事件发生时直接抓直播。
-        protocol=2 得到 HLS 播放列表，ffmpeg 能直接当输入读。
+        走 VTM 中转（与 App 同一通道），不使用开放平台的取流接口 ——
+        后者属于套餐计费能力，到期即不可用。
         """
-        payload = await self._post(
-            "/api/lapp/v2/live/address/get",
-            {
-                "deviceSerial": self._device_serial,
-                "channelNo": str(channel_no),
-                "protocol": str(protocol),
-                "type": str(LIVE_TYPE_PREVIEW),
-                "quality": str(quality),
-                "expireTime": str(min(max(expire_seconds, 1), 86400)),
-                "supportH265": "1",
-            },
-        )
-        if not payload:
+        if self._vtm is None:
+            _LOGGER.debug("未配置 App 通道，取流能力不可用")
             return None
-        data = payload.get("data") or {}
-        url = data.get("url") if isinstance(data, dict) else None
-        return str(url) if url else None
+        try:
+            return await self._vtm.async_live_url(self._device_serial, channel_no=channel_no)
+        except VtmError as err:
+            _LOGGER.warning("VTM 直播地址获取失败：%s", err)
+            return None
 
     async def async_get_playback_url(
         self,
@@ -641,57 +629,21 @@ class EzvizApiClient:
         support_h265: bool = True,
         expire_seconds: int = 3600,
     ) -> str | None:
-        """获取「SD 卡本地录像」的回放取流地址。
+        """获取「SD 卡本地录像」的回放取流地址（走 VTM 中转）。
 
-        文档：https://open.ys7.com/help/1599
-        /api/lapp/v2/live/address/get，type=2 表示本地录像回放。
-        与云存储点播（vod/file/address）是两条完全不同的链路：
-        - 云存储：需要订阅，拿的是 mp4/hls 点播地址，能直接下载；
-        - 本地回放：不需要订阅，走设备推流，是 flv/rtmp 实时流，
-          只能边推边收，收完再转封装成 mp4。
-
-        **supportH265 必须传 1**：这台锁出的是 H265 码流，若声明「不要求 H265」，
-        平台不会转码，而是直接推一段写着「视频编码类型非H264，请修改为H264」的
-        提示画面（固定约 144KB），看起来像录像其实是张图。
-
-        注意：设备开启「视频加密」(isEncrypt=1) 时，本接口返回 60090
-        「设备已加密，回放场景暂不支持取流」，此时无法取录像。
+        时间按**设备本地时钟**的字面值上报；服务器不接受 UTC 值。
         """
-        start_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_ms / 1000))
-        end_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end_ms / 1000))
-        payload = await self._post(
-            "/api/lapp/v2/live/address/get",
-            {
-                "deviceSerial": self._device_serial,
-                "channelNo": str(channel_no),
-                "protocol": str(protocol),
-                "type": str(PLAYBACK_TYPE_LOCAL),
-                "quality": str(quality),
-                "startTime": start_str,
-                "stopTime": end_str,
-                "supportH265": "1" if support_h265 else "0",
-                "expireTime": str(min(max(expire_seconds, 1), 86400)),
-            },
-        )
-        code = str(payload.get("code"))
-        if code != CODE_OK:
-            msg = str(payload.get("msg") or "")
-            if code == "60090":
-                _LOGGER.warning(
-                    "取不到徘徊录像：设备开启了「视频加密」。请在萤石 App 里关闭视频加密后重试（%s）",
-                    msg,
-                )
-            else:
-                _LOGGER.info(
-                    "本地录像回放取流失败 code=%s msg=%s（%s ~ %s）", code, msg, start_str, end_str
-                )
+        if self._vtm is None:
+            _LOGGER.debug("未配置 App 通道，回放取流能力不可用")
             return None
-        data = payload.get("data") or {}
-        if isinstance(data, dict):
-            for key in ("url", "playUrl", "address"):
-                if data.get(key):
-                    return str(data[key])
-        return None
+        try:
+            return await self._vtm.async_playback_url(
+                self._device_serial, start_ms, end_ms, channel_no=channel_no
+            )
+        except VtmError as err:
+            _LOGGER.info("VTM 回放地址获取失败（%s ~ %s）：%s",
+                         start_ms, end_ms, err)
+            return None
 
     async def async_stream_to_file(
         self,
@@ -710,37 +662,20 @@ class EzvizApiClient:
         而不是 EOF —— 用 sock_read 超时天然表达这件事。
         """
         loop = asyncio.get_running_loop()
-        timeout = aiohttp.ClientTimeout(total=total_timeout, sock_read=idle_timeout)
-        fh = None
-        written = 0
+        await loop.run_in_executor(None, lambda: dest.parent.mkdir(parents=True, exist_ok=True))
+        if self._vtm is None:
+            raise EzvizApiError("未配置 App 通道，无法取流")
         try:
-            await loop.run_in_executor(None, lambda: dest.parent.mkdir(parents=True, exist_ok=True))
-            fh = await loop.run_in_executor(None, dest.open, "wb")
-            try:
-                async with self._session.get(url, timeout=timeout) as resp:
-                    if resp.status != 200:
-                        raise EzvizApiError(f"取流失败 HTTP {resp.status}")
-                    async for chunk in resp.content.iter_chunked(32768):
-                        written += len(chunk)
-                        if written > max_bytes:
-                            _LOGGER.warning("录像流超过大小上限，截断保存")
-                            break
-                        await loop.run_in_executor(None, fh.write, chunk)
-            except asyncio.TimeoutError:
-                # 正常收尾路径：内容推完了，连接还挂着
-                _LOGGER.debug("录像流空闲超时，视为推送结束（已收 %d 字节）", written)
-            return written
-        except aiohttp.ClientError as err:
-            if written > 0:
-                _LOGGER.debug("录像流中断（已收 %d 字节）：%s", written, err)
-                return written
-            raise EzvizApiError(f"取流网络错误：{err}") from err
-        finally:
-            if fh is not None:
-                try:
-                    await loop.run_in_executor(None, fh.close)
-                except Exception:  # noqa: BLE001 - 关闭失败不影响已落盘内容
-                    pass
+            data = await async_pull_stream(
+                url,
+                max_seconds=total_timeout,
+                max_bytes=max_bytes,
+                idle_timeout=idle_timeout,
+            )
+        except VtmError as err:
+            raise EzvizApiError(f"取流失败：{err}") from err
+        await loop.run_in_executor(None, dest.write_bytes, data)
+        return len(data)
 
     async def async_download(self, url: str, dest, *, max_bytes: int = 300 * 1024 * 1024) -> int:
         """下载 URL 到本地文件，返回字节数。用于抓拍图与录像存档。

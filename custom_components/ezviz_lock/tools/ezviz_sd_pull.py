@@ -131,6 +131,16 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+try:  # 同目录的拉流状态上报（缺失时降级为空操作，绝不影响取流）
+    import ezviz_pull_status as pull_status  # type: ignore
+except Exception:  # pragma: no cover - 单脚本部署
+
+    class _NullStatus:
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+
+    pull_status = _NullStatus()
+
 VERSION = "2026-11-14-sd2"
 
 DEFAULT_REGION_HOST = "https://open.ys7.com"
@@ -854,7 +864,7 @@ def event_priority(pending: list[dict], state_glob: str, window_s: int,
     return sorted(fresh, key=by_newest) + rest + sorted(stale, key=by_newest)
 
 
-def main() -> int:
+def _main() -> int:
     force_utf8()
     ensure_tz()
     ap = argparse.ArgumentParser(description="萤石门锁 SD 卡录像拉取到 HAOS /media（双路拆流版）")
@@ -916,19 +926,23 @@ def main() -> int:
         for p in problems:
             log(f"  ✗ {p}")
         log("环境自检不通过：请换用带 libx264 的 ffmpeg（放到 /config/bin/ffmpeg 或指定 --ffmpeg）")
+        pull_status.note(result="env", error_kind="env", error="ffmpeg 环境自检不通过")
         return 4
     log("  能力：libx264 / hevc 解码 / hevc_mp4toannexb 全部就绪")
     bad = check_writable(root)
     if bad:
         log(f"  ✗ {bad}")
+        pull_status.note(result="env", error_kind="env", error=str(bad)[:300])
         return 4
     if args.check:
+        pull_status.disable()
         log("环境自检通过（--check 模式，不取流）")
         return 0
 
     lock = RunLock(root / ".pull.lock")
     if not args.no_lock and not lock.acquire():
         log("另一个补录进程正在运行（.pull.lock 被占用），本轮跳过")
+        pull_status.note(result="busy")
         return 3
     try:
         return _run(args, cred, ffmpeg, root, state_glob)
@@ -998,7 +1012,12 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
     elif args.event_priority:
         pending = event_priority(pending, state_glob, args.event_window, failures)
 
+    _oldest = min((int(s["startTime"]) for s in pending), default=None)
+    pull_status.note(segs=len(segs), pending=len(pending),
+                     pending_oldest_ts=(_oldest // 1000 if _oldest else None))
+
     if args.dry_run:
+        pull_status.disable()
         for s in pending:
             t = datetime.fromtimestamp(s["startTime"] / 1000)
             log(f"  待补 {t:%Y-%m-%d %H:%M:%S}  {(s['endTime']-s['startTime'])/1000:.0f}s")
@@ -1011,6 +1030,7 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         segs = pending[-args.limit :] if args.limit else pending
     if not segs:
         log(f"没有待补录像，结束（退出码 {EXIT_NO_CLIP}：交给云端兜底）")
+        pull_status.note(result="noop")
         return EXIT_NO_CLIP
 
     # 最小间隔节流：开门事件会把补录触发得很密集（一次连开三次门就是三个触发），
@@ -1029,6 +1049,7 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
             if gap < args.min_interval:
                 log(f"距上次取流 {gap:.0f}s，未到最小间隔 {args.min_interval}s："
                     f"本轮跳过，待补 {len(pending)} 段留待下次")
+                pull_status.note(result="throttled")
                 return 5
     try:
         atomic_write(root / ".pull_state.json",
@@ -1135,10 +1156,13 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                 except ChannelUnavailable as err:
                     log(f"  回放通道不可用：{err}")
                     log("  整批中止，不再高频打设备；请隔一段时间用 --limit 1 重试")
+                    pull_status.note(result="abort", error_kind="placeholder",
+                                     error=str(err)[:300])
                     abort = True
                     break
                 except Exception as err:  # noqa: BLE001 - 单段失败不能中断整批
                     log(f"  第 {attempt} 次失败：{err}")
+                    pull_status.note(error_kind="other", error=str(err)[:300])
                     if attempt <= args.retry:
                         time.sleep(args.retry_wait * attempt)
         finally:
@@ -1148,6 +1172,8 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         if good:
             failures.pop(key, None)
             ok += 1
+            pull_status.mark_ok()
+            pull_status.note(result="ok")
             if idx < len(segs):
                 time.sleep(args.cooldown)
         else:
@@ -1163,10 +1189,27 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
             log(f"  失败降权记录写入跳过：{err}")
 
     log(f"汇总：成功 {ok} / 跳过 {skipped} / 失败 {failed}，输出目录 {root}")
+    pull_status.note(failed=failed, skipped=skipped)
+    if failed and not abort:
+        pull_status.note(result="fail")
     if abort:
         log("结论：回放通道当前不可用（非脚本故障），稍后低频重试即可")
         return 2
     return 0 if failed == 0 else 1
+
+
+def main() -> int:
+    """入口：带上拉流状态上报（每轮结束把结果写进 /config/logs/ezviz_pull_sd.json）。"""
+    pull_status.begin("sd")
+    rc = 1
+    try:
+        rc = _main()
+        return rc
+    except SystemExit as err:
+        pull_status.note(result="env", error_kind="env", error=str(err)[:300])
+        raise
+    finally:
+        pull_status.finish(rc)
 
 
 if __name__ == "__main__":
