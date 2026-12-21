@@ -86,7 +86,7 @@ except Exception:  # pragma: no cover - 单脚本部署
 
     pull_status = _NullStatus()
 
-VERSION = "2026-11-13-cloud2"
+VERSION = "2026-12-21-rate1"
 DEFAULT_REGION_HOST = "https://open.ys7.com"
 REQUEST_TIMEOUT = 20
 PLACEHOLDER_RESOLUTIONS = ("512x288", "512x272", "640x360")
@@ -718,8 +718,10 @@ def _main() -> int:
     ap.add_argument("--hours", type=int, default=24)
     ap.add_argument("--limit", type=int, default=1, help="每轮最多处理几段，0=不限")
     ap.add_argument("--retry", type=int, default=1)
-    ap.add_argument("--retry-wait", type=int, default=30)
-    ap.add_argument("--cooldown", type=int, default=15)
+    ap.add_argument("--retry-wait", type=int, default=300,
+                    help="失败后等待秒数（默认 300＝5 分钟）")
+    ap.add_argument("--cooldown", type=int, default=180,
+                    help="成功补完一段后到下一段的间隔秒数（默认 180＝3 分钟）")
     ap.add_argument("--ffmpeg", default=None)
     ap.add_argument("--config-entries", default=None)
     ap.add_argument("--state-glob", default=None)
@@ -956,6 +958,9 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         else:
             failures[key] = time.time()
             failed += 1
+            if idx < len(todo):
+                log(f"  失败冷却 {args.retry_wait}s 后再补下一段")
+                time.sleep(args.retry_wait)
         try:
             atomic_write(fail_path, json.dumps(failures, ensure_ascii=False))
         except OSError as err:

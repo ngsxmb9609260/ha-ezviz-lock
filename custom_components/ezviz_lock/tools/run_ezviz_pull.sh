@@ -35,6 +35,8 @@ SD_FIRST=1
 CLOUD_FALLBACK=1
 SD_DUAL=1
 SD_DUAL_WIDTH=720
+# SD 没产出后先等 5 分钟再走云端兜底，避免失败后立刻再拉一轮（可用环境变量覆盖）
+FALLBACK_DELAY=${EZVIZ_FALLBACK_DELAY:-300}
 
 LOG_DIR=/config/logs
 SD_LOG="$LOG_DIR/ezviz_sd_pull.log"
@@ -97,7 +99,8 @@ case "$rc" in
   1|2|5|6)
     # 1=部分失败 2=回放通道不可用 5=SD 侧节流跳过 6=没有可补的段
     if [ "$CLOUD_FALLBACK" = "1" ]; then
-      echo "[$(date '+%F %T')] SD 未产出（rc=$rc），改走云端兜底" >>"$SD_LOG"
+      echo "[$(date '+%F %T')] SD 未产出（rc=$rc），${FALLBACK_DELAY}s 后改走云端兜底" >>"$SD_LOG"
+      [ "$FALLBACK_DELAY" -gt 0 ] 2>/dev/null && sleep "$FALLBACK_DELAY"
       # 末尾的 --log-file 覆盖前面注入的 SD 日志路径，让云脚本写自己的日志
       exec /bin/sh "$CLOUD_WRAPPER" "$@" --log-file "$CLOUD_LOG"
     fi

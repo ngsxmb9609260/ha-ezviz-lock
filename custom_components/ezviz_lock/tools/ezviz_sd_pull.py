@@ -144,7 +144,7 @@ except Exception:  # pragma: no cover - 单脚本部署
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ezviz_vtm import AppSession as _VtmSession, VmtBusy as _VmtBusy
 
-VERSION = "2026-12-20-vtm1"
+VERSION = "2026-12-21-rate1"
 
 DEFAULT_REGION_HOST = "https://open.ys7.com"
 REQUEST_TIMEOUT = 20
@@ -879,9 +879,10 @@ def _main() -> int:
     ap.add_argument("--hours", type=int, default=24, help="向前查询多少小时")
     ap.add_argument("--limit", type=int, default=1, help="最多处理最近的几段，0=不限；默认 1 段低频运行")
     ap.add_argument("--retry", type=int, default=1, help="单段失败重试次数（通道不可用时不重试）")
-    ap.add_argument("--retry-wait", type=int, default=60, help="重试退避基数（秒），逐次递增")
-    ap.add_argument("--cooldown", type=int, default=30,
-                    help="两段之间的冷却秒数。设备同时只允许一路取流，紧接着拉下一段会失败")
+    ap.add_argument("--retry-wait", type=int, default=300,
+                    help="失败后等待秒数（默认 300＝5 分钟）：段内重试与失败后接下一段都按它拉长间隔")
+    ap.add_argument("--cooldown", type=int, default=180,
+                    help="成功补完一段后到下一段的间隔秒数（默认 180＝3 分钟，即每 3 分钟补一个）")
     ap.add_argument("--ffmpeg", default=None, help="ffmpeg 可执行文件，默认自动探测（HAOS 优先 /config/bin/ffmpeg）")
     ap.add_argument("--config-entries", default=None, help="HA 配置文件路径（默认按平台自动）")
     ap.add_argument("--state-glob", default=None, help="HA 持久化状态文件（读开门事件时间）")
@@ -899,8 +900,8 @@ def _main() -> int:
                     help="回放窗口在事件时刻之后取几秒（默认 9，覆盖一次开门录像）")
     ap.add_argument("--max-bytes", type=int, default=8 * 1024 * 1024,
                     help="单段取流字节上限（默认 8MiB）")
-    ap.add_argument("--busy-wait", type=int, default=20,
-                    help="通道占用时的等待秒数（默认 20）")
+    ap.add_argument("--busy-wait", type=int, default=0,
+                    help="已废弃，保留兼容：通道占用不再短等重试，统一按 --retry-wait 冷却")
     ap.add_argument("--log-file", default="", help="把日志同时追加到这个文件（HAOS 定时任务建议开）")
     ap.add_argument("--work-dir", default="",
                     help="中间文件目录（默认 <dest>/.work，与目标同盘，退出即清）")
@@ -1244,8 +1245,7 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                             max_bytes=args.max_bytes,
                         )
                     except _VmtBusy as busy:
-                        log(f"  通道占用（{busy}），{args.busy_wait}s 后重试")
-                        time.sleep(args.busy_wait)
+                        log(f"  通道占用（{busy}），记为失败，{args.retry_wait}s 后再补")
                         raise
                     if len(blob) < MIN_RAW_BYTES:
                         raise ChannelUnavailable(
@@ -1321,7 +1321,7 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                     break
                 except ChannelUnavailable as err:
                     log(f"  本段没有可用录像：{err}")
-                    log(f"  记失败并继续下一段（{args.busy_wait}s 后再试下一段）")
+                    log(f"  记失败，{args.retry_wait}s 后再补下一段")
                     pull_status.note(error_kind="placeholder", error=str(err)[:300])
                     break
                 except Exception as err:  # noqa: BLE001 - 单段失败不能中断整批
@@ -1347,6 +1347,9 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                 out_mp4.unlink(missing_ok=True)
             except OSError:
                 pass
+            if idx < len(segs):
+                log(f"  失败冷却 {args.retry_wait}s 后再补下一段")
+                time.sleep(args.retry_wait)
         try:
             atomic_write(fail_path, json.dumps(failures, ensure_ascii=False))
         except OSError as err:
