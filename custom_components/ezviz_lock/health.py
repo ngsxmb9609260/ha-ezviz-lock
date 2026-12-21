@@ -224,6 +224,9 @@ class HealthMonitor:
         self.data.members = [MemberInfo.from_dict(m) for m in members if isinstance(m, dict)]
         self.data.member_changes = list(raw.get("changes") or [])[:MAX_CHANGE_HISTORY]
         self.data.last_member_change = raw.get("last_change")
+        # 门锁的本地 IP：device/info 在套餐到期后拿不到（10026），
+        # 不恢复的话局域网被动探活会因为 target_ip 为空把 ARP 帧全丢掉。
+        self.data.local_address = raw.get("local_address") or None
         # 只有存过名单才允许比对，否则首次启动会把「全部成员」误报成新增
         self._has_baseline = bool(members)
         self._baseline_saved = bool(members)
@@ -235,6 +238,7 @@ class HealthMonitor:
                 "members": [m.to_dict() for m in self.data.members],
                 "changes": self.data.member_changes[:MAX_CHANGE_HISTORY],
                 "last_change": self.data.last_member_change,
+                "local_address": self.data.local_address,
                 "saved_at": dt_util.now().isoformat(timespec="seconds"),
             }
         )
@@ -284,7 +288,13 @@ class HealthMonitor:
         self.data.signal_pct = _signal_pct(info.get("signal"))
         self.data.net_type = info.get("netType")
         self.data.ssid = info.get("ssid")
-        self.data.local_address = info.get("localAddress")
+        old_addr = self.data.local_address
+        new_addr = info.get("localAddress")
+        if new_addr:
+            self.data.local_address = new_addr
+        if self.data.local_address != old_addr:
+            # 记住本地 IP：后续 device/info 失联时局域网被动探活仍能用它
+            await self._async_save()
         await self._async_handle_online_notify()
 
     # ---------------------------------------------------------------- 云端回放健康
