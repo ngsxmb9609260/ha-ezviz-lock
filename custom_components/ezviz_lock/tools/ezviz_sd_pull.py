@@ -119,6 +119,15 @@ SD 段预筛（v2.0.5，方案 A）
 查询失败的那天 fail-open 回退直接取流；距事件不足 ``--prefilter-grace``（默认
 600s）的段不预筛（段清单可能还没封口）。``--no-prefilter`` 可整体关闭。
 开放平台 ``video/by/time`` 对个人版返回 10026，不能用于预筛，故改走 App 通道。
+
+5402 快失败（v2.0.6，方案 B）
+----------------------------
+预筛只能挡掉「段清单里根本没有」的情况；清单有段但设备仍回 ``result=5402``
+（该时刻没有可用回放）时，这是确定性失败，同一段反复试不会变好却每次唤醒门锁。
+v2.0.6 起：5402 单独走 ``VmtNoRecording``，失败上限从 ``--max-attempts``（5 次）
+降为 **2 次**（首轮 + 重试 1 次，防录像刚写入还没封口）；第 2 次仍 5402 直接写
+``.pull_dead.json`` 并记 ``ezviz_pull_giveup.log``，不再拉取。5405（通道暂满）
+与网络类错误仍走原来的 5 次。旧失败记录（无 ``kind`` 字段）不受影响。
 """
 
 from __future__ import annotations
@@ -152,9 +161,18 @@ except Exception:  # pragma: no cover - 单脚本部署
     pull_status = _NullStatus()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ezviz_vtm import AppSession as _VtmSession, VmtBusy as _VmtBusy
+from ezviz_vtm import (
+    AppSession as _VtmSession,
+    VmtBusy as _VmtBusy,
+    VmtNoRecording as _VmtNoRecording,
+)
 
-VERSION = "2026-12-31-prefilter-sd"
+VERSION = "2026-12-31-fastfail-5402"
+
+# 方案 B（v2.0.6）：result=5402「该时刻没有可用回放」是确定性失败，同一段再试
+# 基本不会变好。第一次失败后再给 1 次机会（防录像刚好还没封口），仍 5402 就直接
+# 放弃，不再走默认的 5 次（每次都要唤醒门锁耗电）。
+NO_RECORDING_ATTEMPTS = 2
 
 DEFAULT_REGION_HOST = "https://open.ys7.com"
 REQUEST_TIMEOUT = 20
@@ -1343,6 +1361,19 @@ def _fail_ts(rec) -> float:
         return 0.0
 
 
+def _attempts_limit(rec, max_attempts: int) -> int:
+    """该段的实际尝试上限（方案 B）。
+
+    ``kind == "no_recording"``（result=5402 该时刻没有可用回放）是确定性失败，
+    只给 ``NO_RECORDING_ATTEMPTS`` 次（默认 2＝首轮 + 重试 1 次）；其它失败维持
+    ``--max-attempts``（默认 5）。旧状态里没有 kind 字段的记录不享受快失败，
+    保持原有 5 次行为。
+    """
+    if isinstance(rec, dict) and rec.get("kind") == "no_recording":
+        return min(max_attempts, NO_RECORDING_ATTEMPTS)
+    return max_attempts
+
+
 def _giveup_log(msg: str) -> None:
     """5 次全失败后的「放弃记录」单独落一份日志，方便事后翻查。"""
     log(msg)
@@ -1503,11 +1534,13 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
     retry_slack = max(0, int(getattr(args, "retry_slack", 90) or 0))
     retry_due_s = max(0, retry_wait - retry_slack)
 
-    # 还没满 5 次的段按 10 分钟节奏重试：未到 --retry-wait 的暂时不算（留到下一次 tick）。
+    # 还没满上限的段按 10 分钟节奏重试：未到 --retry-wait 的暂时不算（留到下一次 tick）。
+    # 上限按失败类型区分（方案 B）：5402 无回放只允许 NO_RECORDING_ATTEMPTS 次。
     def _cooling(t: dict) -> bool:
         k = _fail_key(t)
-        c = _fail_count(failures.get(k))
-        return 0 < c < max_attempts and now_s - _fail_ts(failures.get(k)) < retry_due_s
+        rec = failures.get(k)
+        c = _fail_count(rec)
+        return 0 < c < _attempts_limit(rec, max_attempts) and now_s - _fail_ts(rec) < retry_due_s
 
     # --event-priority：把「最近的门外开门 / 徘徊事件」排到最前。
     if args.event_priority and not args.at:
@@ -1654,11 +1687,12 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         key = _fail_key(seg)
         rec = failures.get(key)
         count = _fail_count(rec)
-        if count >= max_attempts:
-            # 历史遗留：失败已满 5 次但还没归入放弃清单
+        seg_limit = _attempts_limit(rec, max_attempts)
+        if count >= seg_limit:
+            # 历史遗留：失败已达上限但还没归入放弃清单（5402 无回放的段上限是 2 次）
             dead[key] = {"attempts": count, "failed_at": _fail_ts(rec) or time.time(),
                          "reason": f"累计失败 {count} 次，放弃该段不再拉取"}
-            _giveup_log(f"放弃 {key}：累计失败 {count} 次（已达上限 {max_attempts}），不再拉取")
+            _giveup_log(f"放弃 {key}：累计失败 {count} 次（已达上限 {seg_limit}），不再拉取")
             try:
                 atomic_write(dead_path, json.dumps(dead, ensure_ascii=False, indent=1))
             except OSError as err:
@@ -1666,12 +1700,13 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
             failed += 1
             continue
         if rec:
-            log(f"[{idx}/{len(segs)}] {start:%m-%d %H:%M:%S} 之前已失败 {count} 次，本次为第 {count + 1}/{max_attempts} 次尝试")
+            log(f"[{idx}/{len(segs)}] {start:%m-%d %H:%M:%S} 之前已失败 {count} 次，本次为第 {count + 1}/{seg_limit} 次尝试")
         log(f"[{idx}/{len(segs)}] {start:%m-%d %H:%M:%S} 时长 {duration}s -> {out_mp4}")
 
         _save_state()
         good = False
         err_msg = ""
+        fail_kind = ""   # 方案 B：VmtNoRecording(5402) 记为 "no_recording"，走快失败上限
         td = tempfile.mkdtemp(prefix="ezviz_pull_", dir=str(work_root))
         try:
             raw_mkv = Path(td) / f"{stem}.mkv"
@@ -1766,6 +1801,12 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                 err_msg = f"该时刻没有可用录像：{err}"
                 log(f"  {err_msg}")
                 pull_status.note(error_kind="placeholder", error=str(err)[:300])
+            except _VmtNoRecording as gone:
+                # 方案 B：result=5402「该时刻 SD 卡上没有可用回放」——确定性失败。
+                err_msg = str(gone)
+                fail_kind = "no_recording"
+                log(f"  {err_msg}")
+                pull_status.note(error_kind="no_recording", error=str(err_msg)[:300])
             except _VmtBusy as busy:
                 err_msg = f"通道占用：{busy}"
                 log(f"  {err_msg}")
@@ -1794,28 +1835,49 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                 time.sleep(args.cooldown)
             continue
 
-        # ---- 失败：累计次数 +1；满 5 次记日志放弃，否则等下一个 10 分钟 tick 再试 ----
+        # ---- 失败：累计次数 +1；达到该段的上限就记日志放弃，否则等下一个 10 分钟 tick 再试 ----
+        # 方案 B：5402「该时刻没有可用回放」是确定性失败，上限只有 NO_RECORDING_ATTEMPTS（2）。
+        # 本次失败是否为快失败由 fail_kind 决定；同一段之前若已是 no_recording，上限沿用 2。
+        if fail_kind == "no_recording" or (
+                isinstance(rec, dict) and rec.get("kind") == "no_recording"):
+            rec_kind = "no_recording"
+            limit = min(max_attempts, NO_RECORDING_ATTEMPTS)
+        else:
+            rec_kind = ""
+            limit = max_attempts
         try:
             out_mp4.unlink(missing_ok=True)
         except OSError:
             pass
         count += 1
         failures[key] = {"ts": now_ts, "count": count, "error": err_msg[:200]}
+        if rec_kind:
+            failures[key]["kind"] = rec_kind
         failed += 1
         try:
             atomic_write(fail_path, json.dumps(failures, ensure_ascii=False))
         except OSError as err:
             log(f"  失败记录写入跳过：{err}")
-        if count >= max_attempts:
-            dead[key] = {"attempts": count, "failed_at": now_ts,
-                         "reason": f"累计失败 {count} 次全部失败，放弃该段不再拉取；最后错误：{err_msg[:120]}"}
-            _giveup_log(f"放弃 {key}：累计失败 {count} 次全部失败，不再拉取（最后错误：{err_msg[:160]}）")
+        if count >= limit:
+            if rec_kind:
+                reason = (f"该时刻 SD 卡无可用回放（5402，确定性失败），累计尝试 {count} 次"
+                          f"（上限 {limit} 次），放弃该段不再拉取；最后错误：{err_msg[:120]}")
+                _giveup_log(f"放弃 {key}：该时刻无可用回放（5402）已试 {count} 次"
+                            f"（上限 {limit} 次），不再拉取（最后错误：{err_msg[:160]}）")
+            else:
+                reason = f"累计失败 {count} 次全部失败，放弃该段不再拉取；最后错误：{err_msg[:120]}"
+                _giveup_log(f"放弃 {key}：累计失败 {count} 次全部失败，不再拉取（最后错误：{err_msg[:160]}）")
+            dead[key] = {"attempts": count, "failed_at": now_ts, "reason": reason}
             try:
                 atomic_write(dead_path, json.dumps(dead, ensure_ascii=False, indent=1))
             except OSError as err:
                 log(f"  放弃清单写入跳过：{err}")
         else:
-            log(f"  第 {count} 次失败（共 {max_attempts} 次），{retry_wait}s 后再拉取该段")
+            if rec_kind:
+                log(f"  第 {count} 次失败（5402 无回放只给 {limit} 次机会），"
+                    f"{retry_wait}s 后再拉取该段")
+            else:
+                log(f"  第 {count} 次失败（共 {limit} 次），{retry_wait}s 后再拉取该段")
         _save_state()
         # 本轮不再继续下一段：一次只打一次取流，失败后留给下一次 tick（>=retry_wait 后）
         break

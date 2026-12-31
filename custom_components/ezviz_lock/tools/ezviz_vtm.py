@@ -42,8 +42,11 @@ CONNECT_TIMEOUT = 15.0
 INFO_TIMEOUT = 12.0
 DEFAULT_PORT = 8554
 
-# 服务器「暂时占用」类返回码：等一会儿重试即可，不要当权限失败
-RETRY_RESULTS = {5402, 5405}
+# 服务器「暂时占用」类返回码：等一会儿重试即可，不要当权限失败（只含 5405）
+RETRY_RESULTS = {5405}
+# 5402 = 该时刻没有可用回放（SD 卡上根本没有这段录像）。与「通道暂满」不同，
+# 它属于确定性失败：同一时刻反复请求不会变好，上层（v2.0.6 方案 B）据此只重试 1 次。
+NO_RECORDING_RESULTS = {5402}
 
 
 class VtmError(RuntimeError):
@@ -52,6 +55,13 @@ class VtmError(RuntimeError):
 
 class VmtBusy(VtmError):
     """通道被占用（可重试）。"""
+
+
+class VmtNoRecording(VmtBusy):
+    """该时刻没有可用回放（result=5402）：确定性失败，重试基本不会变好。
+
+    继承 :class:`VmtBusy` 以兼容旧调用方（``except VmtBusy`` 仍能捕获）。
+    """
 
 
 # ---------------------------------------------------------------- protobuf
@@ -462,10 +472,13 @@ def pull_playback(endpoint: Endpoint, begin: datetime, end: datetime, *,
         if redirect and key:
             url, stream_key = redirect, key
             continue
+        if result in NO_RECORDING_RESULTS:
+            # 5402：该时刻 SD 卡上没有可用回放（确定性失败）。
+            # 立即抛 VmtNoRecording，让上层走「只重试 1 次」的快速放弃路径（方案 B）。
+            raise VmtNoRecording(f"该时刻没有可用回放（result={result}）")
         if result in RETRY_RESULTS:
-            # 5402/5405：服务器对该时刻没有可用回放（该时段无录像，或通道暂满）。
-            # 立即失败让上层换下一段，不做长时间等待——同一段反复重试不会变好。
-            raise VmtBusy(f"该时刻没有可用回放或通道暂满（result={result}）")
+            # 5405 等「通道暂满」：等一会儿重试即可，按普通占用处理（仍走完整重试次数）。
+            raise VmtBusy(f"回放通道暂满（result={result}）")
         if result not in (0, None):
             raise VtmError(f"服务器拒绝（result={result}）")
         budget = min(max_bytes, max(2 * 1024 * 1024,
