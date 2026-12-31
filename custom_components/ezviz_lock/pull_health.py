@@ -1,7 +1,7 @@
 """云端回放 / 取流健康评估（纯逻辑，无 Home Assistant 依赖，便于本地单测）。
 
 数据来源是拉流脚本每轮结束写下的状态快照：<config_dir>/logs/ezviz_pull_sd.json
-与 ezviz_pull_cloud.json（见 scripts/ezviz_pull_status.py）。
+（原 cloud lane 已按用户强制规则移除，仅保留本地 SD 卡回放）。
 
 为什么单独做这层：`/api/lapp/device/info` 的 ``status`` 只是「设备 ↔ 萤石云」的心跳，
 2026-12-13 17:55 起设备全程在线，但回放通道只回 512x288 提示流，SD 录像一段都拉不下来。
@@ -24,10 +24,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-LANES: tuple[str, ...] = ("sd", "cloud")
+LANES: tuple[str, ...] = ("sd",)  # 仅本地 SD 卡；云端回放已按用户强制规则禁用
 STATUS_FILES: dict[str, str] = {
     "sd": "ezviz_pull_sd.json",
-    "cloud": "ezviz_pull_cloud.json",
 }
 LANE_LABELS: dict[str, str] = {"sd": "SD 回放", "cloud": "云存储"}
 
@@ -185,8 +184,7 @@ def evaluate(status_dir: str | Path, now: float | None = None) -> PullHealth:
             out.last_error_kind = worst.get("error_kind")
             out.last_error_lane = worst.get("lane")
 
-    # 主链路是 SD 回放：SD 的状态过期/缺失时不做「正常」结论（云存储只是兜底，
-    # 云那份还在更新不能证明 SD 回放没问题），否则会自动掩盖 SD 脚本停摆。
+    # 只评估本地 SD 回放：状态过期/缺失时不做「正常」结论，避免掩盖 SD 脚本停摆。
     sd_state = (out.lanes.get("sd") or {}).get("state")
     if sd_state not in ("ok", "warn"):
         out.state = "unknown"

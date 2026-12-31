@@ -297,9 +297,9 @@ class HealthMonitor:
             await self._async_save()
         await self._async_handle_online_notify()
 
-    # ---------------------------------------------------------------- 云端回放健康
+    # ---------------------------------------------------------------- 本地 SD 取流健康
     async def _async_refresh_pull(self) -> None:
-        """读拉流脚本写的状态快照，评估「云端回放」是否正常，并在变化时通知。"""
+        """读 SD 拉流脚本的状态快照，评估「本地 SD 取流」是否正常，并在变化时通知。"""
         try:
             health = await self.hass.async_add_executor_job(evaluate, self._pull_dir)
         except Exception as err:  # noqa: BLE001 - 状态读取失败绝不能影响主链路
@@ -332,7 +332,7 @@ class HealthMonitor:
             await self._async_persistent("ezviz_lock_cloud_down", None, None)
 
     async def _async_handle_pull_notify(self, pull: PullHealth) -> None:
-        """云通但视频断（回放异常）/ 已恢复。unknown 不做状态转换，避免误报恢复。"""
+        """本地 SD 录像取流异常 / 已恢复。unknown 不做状态转换，避免误报恢复。"""
         if pull.state == "unknown":
             return
         current = "warn" if pull.state == "warn" else "ok"
@@ -340,13 +340,13 @@ class HealthMonitor:
         self._notify_prev["pull"] = current
         if current == "warn":
             msg = self._pull_warn_text(pull)
-            await self._async_persistent("ezviz_lock_video_down", "云端回放异常", msg)
+            await self._async_persistent("ezviz_lock_video_down", "SD 录像取流异常", msg)
             if prev == "ok":
-                await self._async_push("云端回放异常", msg)
+                await self._async_push("SD 录像取流异常", msg)
             return
         if prev == "warn":
             await self._async_persistent("ezviz_lock_video_down", None, None)
-            await self._async_push("云端回放已恢复", "云端回放/取流通道已恢复，待补录像会由定时脚本自动补齐。")
+            await self._async_push("SD 录像取流已恢复", "本地 SD 录像取流已恢复，待补录像会由定时脚本自动补齐。")
         elif prev is None:
             await self._async_persistent("ezviz_lock_video_down", None, None)
 
@@ -370,8 +370,8 @@ class HealthMonitor:
             bits.append(f"{lane}最近错误：{pull.last_error}")
         detail = "；".join(bits) if bits else "拉流通道异常"
         return (
-            f"门锁云端心跳正常，但回放/取流通道异常：{detail}。"
-            "录像仍在设备 / SD 卡上，通道恢复后定时脚本会自动回补。"
+            f"门锁本地 SD 录像取流异常：{detail}。"
+            "录像仍在设备 SD 卡上，定时脚本会在下次低频轮次自动补录。"
         )
 
     async def _async_persistent(
