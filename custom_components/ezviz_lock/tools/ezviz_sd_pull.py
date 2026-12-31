@@ -39,7 +39,7 @@ open.ys7.com
 ----------------------------------
 SD 回放与云回放同源：两路摄像头帧奇偶交织进一条 HEVC，却只带上摄的
 1504x1968 SPS，下摄帧按错画幅解码必然全绿。换入下摄的 VPS/SPS/PPS
-（同目录 `ezviz_cloud_pull.py` 里的 `B_ROAD_PARAMS_HEX`）后 B 路 0% 绿，
+（内置 `B_ROAD_PARAMS_HEX` 参数集）后 B 路 0% 绿，
 再按「上摄在上 / 下摄在下」vstack 成 720x1348。失败自动回退单路 A。
 
 声音（v1.4.0 修复）
@@ -144,7 +144,7 @@ except Exception:  # pragma: no cover - 单脚本部署
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ezviz_vtm import AppSession as _VtmSession, VmtBusy as _VmtBusy
 
-VERSION = "2026-12-21-rate1"
+VERSION = "2026-12-31-retry5"
 
 DEFAULT_REGION_HOST = "https://open.ys7.com"
 REQUEST_TIMEOUT = 20
@@ -154,16 +154,16 @@ MAX_LOG_BYTES = 5 * 1024 * 1024
 
 # 退出码：包装器据此决定要不要回退云端补录。
 #   0=有产出或已存在  1=部分失败  2=回放通道不可用  3=进程锁被占
-#   4=环境不可用      5=节流跳过  6=本轮没有可补的段（需要云端兜底）
+#   4=环境不可用      5=节流跳过  6=本轮没有可补的段（告警锚点已全部落盘，不取流）
 EXIT_NO_CLIP = 6
 
-# 下摄（B 路，1920x1080 横屏）的参数集。SD 回放与云回放一样，只带上摄的
-# 1504x1968 SPS，B 路帧必须换这套才能解码（否则全绿）。参数集与云脚本共用，
-# 避免两处各维护一份；单独部署 SD 脚本而云脚本缺席时自动降级为单路 A。
-try:  # noqa: SIM105 - 缺文件属正常部署形态，降级即可
-    from ezviz_cloud_pull import B_ROAD_PARAMS_HEX  # type: ignore
-except Exception:  # pragma: no cover - 单脚本部署
-    B_ROAD_PARAMS_HEX = {}
+# 下摄（B 路，1920x1080 横屏）的 VPS/SPS/PPS 参数集（原取自云脚本，现内置，不再依赖任何云函数）。
+# SD 回放只带上摄的 1504x1968 SPS，B 路帧必须换这套才能解码，否则全绿。
+B_ROAD_PARAMS_HEX = {
+    32: "40010c01ffff0160000003000003000003000003007bac09",
+    33: "4201010160000003000003000003000003007ba003c0801107cb8aad3ba24bb2",
+    34: "4401c072f03b24",
+}
 
 # ---------------------------------------------------------------------------
 # 平台路径：HAOS 用 /config、/media；Windows 调试机回退 Y:/M:
@@ -701,7 +701,7 @@ def fix_b_road(ffmpeg: str, annexb: Path, workdir: Path) -> tuple[Path, int]:
     方便任意 seek。已在 2026-11-13 21:5x 的 SD 段（20:55:39）实测通过。
     """
     if not B_ROAD_PARAMS_HEX:
-        raise RuntimeError("缺少下摄参数集（同目录 ezviz_cloud_pull.py 不可用）")
+        raise RuntimeError("缺少下摄参数集 B_ROAD_PARAMS_HEX")
     frames: list[bytes] = []
     for payload, nal_type in iter_annexb_nals(annexb.read_bytes()):
         if 1 <= nal_type <= 21:
@@ -832,8 +832,11 @@ def event_priority(pending: list[dict], state_glob: str, window_s: int,
     for p in sorted(glob.glob(state_glob)):
         try:
             d = json.loads(Path(p).read_text(encoding="utf-8"))["data"]
+            # 只认门外开门（室内开门 open_type=5 没有门外画面，不取流）
             times += [int(e["open_time_ms"]) for e in (d.get("events") or [])
-                      if not e.get("is_close") and e.get("open_time_ms")]
+                      if not e.get("is_close") and e.get("open_time_ms")
+                      and e.get("open_type") is not None
+                      and int(e.get("open_type")) in OUTSIDE_OPEN_TYPES]
             # 徘徊唤醒同样要优先：它和开门是两条独立事件流，录像也在 SD 卡上。
             lo_times += [int(x["time_ms"]) for x in (d.get("loiter") or [])
                          if x.get("time_ms")]
@@ -841,7 +844,7 @@ def event_priority(pending: list[dict], state_glob: str, window_s: int,
             continue
     times += lo_times
     if not times:
-        log(f"  未读到开门/徘徊事件（{state_glob}），按时间倒序处理")
+        log(f"  未读到门外开门/徘徊事件（{state_glob}），按时间倒序处理")
         return pending
     failures = failures or {}
     now = time.time()
@@ -851,10 +854,20 @@ def event_priority(pending: list[dict], state_glob: str, window_s: int,
         t = int(seg.get("moment") or seg.get("startTime"))
         return min(abs(t - x) for x in times) / 1000.0
 
+    def seg_key(s: dict) -> str:
+        # 与 _run 的失败记录 key 完全一致：date_dir/stem（start 时刻，非 moment）
+        return f"{s['date_dir'].name}/{s['stem']}"
+
     def recently_failed(seg: dict) -> bool:
-        st = datetime.fromtimestamp(int(seg.get("moment") or seg.get("startTime")) / 1000)
-        key = st.strftime("%Y-%m-%d/%H%M%S")
-        return now - float(failures.get(key, 0)) < 3600
+        v = failures.get(seg_key(seg))
+        if v is None:
+            # 兼容旧版按 moment 记的降权键（与 start 差 lead 秒）
+            st = datetime.fromtimestamp(int(seg.get("moment") or seg.get("startTime")) / 1000)
+            v = failures.get(st.strftime("%Y-%m-%d/%H%M%S"))
+        if v is None:
+            return False
+        ts = _fail_ts(v)
+        return bool(ts) and now - ts < 3600
 
     hit = [s for s in pending if nearest(s) <= window_s]
     rest = [s for s in pending if nearest(s) > window_s]
@@ -863,7 +876,7 @@ def event_priority(pending: list[dict], state_glob: str, window_s: int,
     if hit:
         log(f"  按事件时刻优先：{len(hit)} 段命中 ±{window_s}s"
             f"（其中 {len(stale)} 段 1h 内失败过，降权；"
-            f"读取 {len(times) - len(lo_times)} 条开门 + {len(lo_times)} 条徘徊）")
+            f"读取 {len(times) - len(lo_times)} 条门外开门 + {len(lo_times)} 条徘徊）")
     # 命中事件最近优先：越新的开门越靠近现在，页面最上面那几条先有录像。
     # 用 -moment（事件时刻）倒序，保证 17:57 / 17:13 这类最近人脸开门排在徘徊段之前。
     by_newest = lambda s: -int(s.get("moment") or s.get("startTime"))
@@ -878,9 +891,12 @@ def _main() -> int:
                     help="目标根目录（HAOS 默认 /media/tpcamera/door-lock；Windows 默认 M:/tpcamera/door-lock）")
     ap.add_argument("--hours", type=int, default=24, help="向前查询多少小时")
     ap.add_argument("--limit", type=int, default=1, help="最多处理最近的几段，0=不限；默认 1 段低频运行")
-    ap.add_argument("--retry", type=int, default=1, help="单段失败重试次数（通道不可用时不重试）")
-    ap.add_argument("--retry-wait", type=int, default=300,
-                    help="失败后等待秒数（默认 300＝5 分钟）：段内重试与失败后接下一段都按它拉长间隔")
+    ap.add_argument("--retry", type=int, default=0,
+                    help="已废弃（保留兼容，不再使用）：同一段改为 --max-attempts 次尝试、每次失败间隔 --retry-wait")
+    ap.add_argument("--retry-wait", type=int, default=600,
+                    help="失败后等待秒数（默认 600＝10 分钟）：失败后隔这么久才允许再拉同一段（由自动化每 10 分钟 tick 命中）")
+    ap.add_argument("--max-attempts", type=int, default=5,
+                    help="同一段累计最多取流几次（默认 5，跨轮累计）；全部失败后记入 .pull_dead.json 与 ezviz_pull_giveup.log，不再拉取")
     ap.add_argument("--cooldown", type=int, default=180,
                     help="成功补完一段后到下一段的间隔秒数（默认 180＝3 分钟，即每 3 分钟补一个）")
     ap.add_argument("--ffmpeg", default=None, help="ffmpeg 可执行文件，默认自动探测（HAOS 优先 /config/bin/ffmpeg）")
@@ -909,6 +925,8 @@ def _main() -> int:
                     help="两次真正取流之间的最小间隔秒数（默认 600）。门锁开门事件会频繁触发补录，"
                          "靠它挡住连续取流打爆回放通道（§8.5 冷却 15-20 分钟）。"
                          "取值必须小于 30 分钟定时周期，否则定时那轮会被自己的上一轮挡住")
+    ap.add_argument("--max-failures", type=int, default=0,
+                    help="已废弃（保留兼容，不再使用）：改用 --max-attempts")
     ap.add_argument("--no-throttle", action="store_true",
                     help="忽略最小间隔节流（手动补录时用）")
     ap.add_argument("--no-lock", action="store_true", help="不检查进程互斥锁")
@@ -1025,8 +1043,18 @@ def dump_track(ffmpeg: str, src: Path, index: int, dest: Path) -> tuple[Path, st
     return dest, f"{dest.stat().st_size} B"
 
 
+# 与 custom_components/ezviz_lock/const.py 的 OUTSIDE_OPEN_TYPES 保持一致。
+# 室内开门（open_type=5，user="用户"）物理上没有门外画面，不写 SD 录像，
+# 不得作为取流锚点（2026-12-29 用户确认：所有写"用户"的室内开门全部无录像）。
+OUTSIDE_OPEN_TYPES = {0, 1, 2, 3, 4, 6, 7}
+
+
 def _read_event_times(state_glob: str, lookback_s: int) -> list[int]:
-    """从 HA 状态文件读最近的开門 / 徘徊事件时刻（毫秒，升序去重）。"""
+    """只采集会产生 SD 录像的告警锚点：门外开门（人脸/抓拍告警）与徘徊告警。
+
+    室内开门（open_type=5 / "用户"）与关门事件不写 SD 录像，跳过，
+    避免向门锁请求不存在的回放段（必然 5402 且唤醒门锁耗电）。
+    """
     times: list[int] = []
     now = time.time()
     for path in sorted(glob.glob(state_glob)):
@@ -1038,6 +1066,10 @@ def _read_event_times(state_glob: str, lookback_s: int) -> list[int]:
             ms = ev.get("open_time_ms")
             if not ms or ev.get("is_close"):
                 continue
+            op = ev.get("open_type")
+            # 只保留门外开门类型（会触发人脸/抓拍告警并写 SD 录像）
+            if op is None or int(op) not in OUTSIDE_OPEN_TYPES:
+                continue
             if now - int(ms) / 1000 <= lookback_s:
                 times.append(int(ms))
         for lo in data.get("loiter") or []:
@@ -1046,12 +1078,11 @@ def _read_event_times(state_glob: str, lookback_s: int) -> list[int]:
                 times.append(int(ms))
     return sorted(set(times))
 
-
 def build_event_targets(times: list[int], root: Path, *, lead: int, tail: int) -> list[dict]:
     """把事件时刻变成待补目标：以开门时刻为锚点，向前 lead 秒、向后 tail 秒。
 
     不再有「段清单」，所以「已补过」按落盘文件判断：
-    ``<日期>/<HHMMSS>_sd.mp4``（或以 _cloud 结尾的同一时刻）存在且够大即视为完成。
+    ``<日期>/<HHMMSS>_sd.mp4``（历史遗留的 ``_cloud.mp4`` 同名时刻也算已有）存在且够大即视为完成。
     """
     targets: list[dict] = []
     for ms in times:
@@ -1102,36 +1133,88 @@ def find_other_clip(root: Path, start: datetime, suffix: str,
     return None
 
 
-def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
-    # 取流会话：App 中转通道（与集成同一套协议，不占开放平台额度）
-    app_cfg_path = Path(os.environ.get(
-        "EZVIZ_APP_CONFIG", str(HA_CONFIG_DIR / "ezviz_lock_app.json")))
+def _fail_key(seg: dict) -> str:
+    """失败/放弃记录的键：<日期>/<HHMMSS>（不含 _sd 后缀，与目标 stem 一致）。"""
+    return f"{seg['date_dir'].name}/{seg['stem']}"
+
+
+def _fail_count(rec) -> int:
+    """兼容旧版数字型记录（只有时间戳）与新版 {ts,count,error} 字典。"""
+    if isinstance(rec, dict):
+        try:
+            return int(rec.get("count") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return 1 if rec else 0
+
+
+def _fail_ts(rec) -> float:
+    if isinstance(rec, dict):
+        try:
+            return float(rec.get("ts") or 0)
+        except (TypeError, ValueError):
+            return 0.0
     try:
-        app_cfg = json.loads(app_cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as err:
-        raise SystemExit(f"读取 App 配置失败（{app_cfg_path}）：{err}")
-    session = _VtmSession(app_cfg)
-    endpoint = session.endpoint(cred["device_serial"])
+        return float(rec or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _giveup_log(msg: str) -> None:
+    """5 次全失败后的「放弃记录」单独落一份日志，方便事后翻查。"""
+    log(msg)
+    base = None
+    try:
+        base = pull_status.status_path("sd").parent
+    except Exception:  # noqa: BLE001
+        base = None
+    if base is None:
+        return
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        with (base / "ezviz_pull_giveup.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+    except OSError:
+        pass
+
+
+def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
     global _pull_playback
     if _pull_playback is None:
         from ezviz_vtm import pull_playback as _pp
         _pull_playback = _pp
-    log(f"取流通道：{endpoint.host}:{endpoint.port}（App 中转，不走开放平台）")
 
-    # 不再向开放平台要「有哪些录像段」——那个接口属于计费拉流能力。
-    # 改为以本地记录的开門 / 徘徊事件时刻为锚点，逐次请求该时刻附近一小段回放。
-    now_ms = int(time.time() * 1000)
+    # 以本地记录的「门外开门 / 徘徊」事件时刻为锚点，逐次请求该时刻附近一小段回放。
+    # 室内开门（open_type=5）物理上没有门外画面，已在 _read_event_times 里过滤掉，不取流。
     times = _read_event_times(state_glob, args.hours * 3600)
-    log(f"设备 {cred['device_serial']}：近 {args.hours}h 记录到 {len(times)} 个事件")
+    log(f"设备 {cred['device_serial']}：近 {args.hours}h 记录到 {len(times)} 个可补事件（已排除室内开门/关门）")
     targets = build_event_targets(times, root, lead=args.lead, tail=args.tail)
     pending = [t for t in targets if not t["done"]]
     log(f"其中待补 {len(pending)} 个（已有 {len(targets) - len(pending)} 个）")
     segs = targets  # 后面的循环统一按目标处理
     fail_path = root / ".pull_failures.json"
     try:
-        failures: dict = json.loads(fail_path.read_text(encoding="utf-8"))
+        raw_fail: dict = json.loads(fail_path.read_text(encoding="utf-8"))
+        if not isinstance(raw_fail, dict):
+            raw_fail = {}
     except (OSError, ValueError):
-        failures = {}
+        raw_fail = {}
+    # 统一成 {ts,count,error} 结构（旧数字记录换算成 count=1）
+    failures: dict = {}
+    for k, v in raw_fail.items():
+        if isinstance(v, dict):
+            failures[k] = v
+        else:
+            failures[k] = {"ts": _fail_ts(v), "count": 1, "error": ""}
+    dead_path = root / ".pull_dead.json"
+    try:
+        dead: dict = json.loads(dead_path.read_text(encoding="utf-8"))
+        if not isinstance(dead, dict):
+            dead = {}
+    except (OSError, ValueError):
+        dead = {}
+    max_attempts = max(1, int(getattr(args, "max_attempts", 5) or 5))
+    retry_wait = max(0, int(args.retry_wait))
 
     if args.at:
         wanted = {x.strip() for x in args.at.split(",") if x.strip()}
@@ -1141,6 +1224,12 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                     or at.strftime("%Y-%m-%d %H%M%S") in wanted)
         pending = [t for t in pending if _wanted(t)]
         log(f"  --at 指定 {len(wanted)} 个时刻，命中待补 {len(pending)} 个")
+    elif dead:
+        before = len(pending)
+        pending = [t for t in pending if _fail_key(t) not in dead]
+        if before != len(pending):
+            log(f"  放弃清单过滤：跳过 {before - len(pending)} 段"
+                f"（已累计失败 {max_attempts} 次，记于 {dead_path.name}，不再拉取）")
 
     _oldest = min((int(t["moment"]) for t in pending), default=None)
     pull_status.note(segs=len(segs), pending=len(pending),
@@ -1150,27 +1239,45 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         pull_status.disable()
         for t in pending:
             at = datetime.fromtimestamp(t["moment"] / 1000)
+            k = _fail_key(t)
             log(f"  待补 {at:%Y-%m-%d %H:%M:%S}  窗口 "
-                f"{t['start']:%H:%M:%S}~{t['end']:%H:%M:%S}")
+                f"{t['start']:%H:%M:%S}~{t['end']:%H:%M:%S}  已失败 {_fail_count(failures.get(k))} 次")
         return 0
 
-    # --event-priority：调用 event_priority 把「最近的开门/徘徊事件」排到最前，
-    # 让页面最上面那几条（最近人脸开门）先有录像，避免一直补最旧的徘徊段。
-    # 默认（无该开关）：取最新的（事件按时序升序，取尾部）。
+    now_s = time.time()
+    # tick 在整分 :00 触发，上次取流/失败常落在 :02 前后，给 30s 余量，避免差几秒被判成「未到期」
+    retry_due_s = max(0, retry_wait - 30)
+
+    # 还没满 5 次的段按 10 分钟节奏重试：未到 --retry-wait 的暂时不算（留到下一次 tick）。
+    def _cooling(t: dict) -> bool:
+        k = _fail_key(t)
+        c = _fail_count(failures.get(k))
+        return 0 < c < max_attempts and now_s - _fail_ts(failures.get(k)) < retry_due_s
+
+    # --event-priority：把「最近的门外开门 / 徘徊事件」排到最前。
     if args.event_priority and not args.at:
         pending = event_priority(pending, state_glob, args.event_window, failures)
-        segs = pending[: args.limit] if args.limit else pending
+    ready = [t for t in pending if not _cooling(t)]
+    if len(ready) != len(pending):
+        log(f"  冷却中跳过 {len(pending) - len(ready)} 段（距上次失败不足 {retry_wait}s，留到下次）")
+    # 到期重试的段排到新段前面：失败段按 10 分钟节奏重试，不被不断出现的新事件挤掉
+    due_list = [t for t in ready if _fail_count(failures.get(_fail_key(t))) > 0]
+    fresh_list = [t for t in ready if _fail_count(failures.get(_fail_key(t))) == 0]
+    ranked = due_list + fresh_list
+    if due_list:
+        log(f"  到期重试 {len(due_list)} 段优先于新段 {len(fresh_list)} 段")
+    if args.event_priority or args.at:
+        segs = ranked[: args.limit] if args.limit else ranked
     else:
-        segs = pending[-args.limit :] if args.limit else pending
+        segs = ranked[-args.limit :] if args.limit else ranked
     if not segs:
-        log(f"没有待补录像，结束（退出码 {EXIT_NO_CLIP}：交给云端兜底）")
+        log(f"没有可补录像（待补 {len(pending)} 段均在冷却/已处理），结束（退出码 {EXIT_NO_CLIP}）")
         pull_status.note(result="noop")
         return EXIT_NO_CLIP
 
-    # 最小间隔节流：开门事件会把补录触发得很密集（一次连开三次门就是三个触发），
-    # 而回放通道连续取流 12-14 段后必然进入 15-20 分钟冷却（表现为 404 / 512x288 提示图）。
-    # 这里卡一道闸：距上次真正取流不足 min-interval 就整轮跳过，待补段留到下一轮，
-    # 既不丢段，也不会把设备打到冷却。--at（手动指定）与 --no-throttle 可绕过。
+    # 节流：距上次取流不足 --min-interval（默认 1800s）整轮跳过；
+    # 例外：有「到期重试」的段（上次失败已隔满 retry-wait）时，允许按 10 分钟节奏重试。
+    due_retry = any(_fail_count(failures.get(_fail_key(t))) > 0 for t in segs)
     if args.min_interval > 0 and not args.at and not args.no_throttle:
         st_path = root / ".pull_state.json"
         last_ms = 0
@@ -1179,18 +1286,29 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         except (OSError, ValueError, AttributeError):
             last_ms = 0
         if last_ms:
-            gap = time.time() - last_ms / 1000.0
-            if gap < args.min_interval:
+            gap = now_s - last_ms / 1000.0
+            allow_retry = due_retry and gap >= retry_due_s
+            if gap < args.min_interval and not allow_retry:
                 log(f"距上次取流 {gap:.0f}s，未到最小间隔 {args.min_interval}s："
                     f"本轮跳过，待补 {len(pending)} 段留待下次")
                 pull_status.note(result="throttled")
                 return 5
+
+    # 惰性建会话：确实要取流了才登录 App 通道 / 连中转（没事可做不碰门锁）
+    app_cfg_path = Path(os.environ.get(
+        "EZVIZ_APP_CONFIG", str(HA_CONFIG_DIR / "ezviz_lock_app.json")))
     try:
-        atomic_write(root / ".pull_state.json",
-                     json.dumps({"last_pull_ms": int(time.time() * 1000),
-                                 "min_interval_s": args.min_interval}, ensure_ascii=False))
-    except OSError as err:
-        log(f"  节流状态写入跳过：{err}")
+        app_cfg = json.loads(app_cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise SystemExit(f"读取 App 配置失败（{app_cfg_path}）：{err}")
+    session = _VtmSession(app_cfg)
+    try:
+        endpoint = session.endpoint(cred["device_serial"])
+        log(f"取流通道：{endpoint.host}:{endpoint.port}（App 中转，不走开放平台）")
+    except Exception as err:  # noqa: BLE001
+        log(f"取流会话获取失败：{err}")
+        pull_status.note(result="abort", error_kind="other", error=str(err)[:300])
+        return 2
 
     # 中间文件：默认与目标同盘（HAOS 上 /tmp 在 overlay，够用但同盘更稳）
     work_root = Path(args.work_dir) if args.work_dir else root / ".work"
@@ -1200,11 +1318,16 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         log(f"中间目录不可用（{err}），改用系统临时目录")
         work_root = Path(tempfile.gettempdir())
 
+    def _save_state() -> None:
+        try:
+            atomic_write(root / ".pull_state.json",
+                         json.dumps({"last_pull_ms": int(time.time() * 1000),
+                                     "min_interval_s": args.min_interval}, ensure_ascii=False))
+        except OSError as err:
+            log(f"  节流状态写入跳过：{err}")
+
     ok = skipped = failed = 0
-    abort = False
     for idx, seg in enumerate(segs, 1):
-        if abort:
-            break
         start = seg["start"]
         duration = max(3, int((seg["end"] - start).total_seconds()))
         date_dir = seg["date_dir"]
@@ -1216,152 +1339,179 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
             skipped += 1
             continue
 
+        key = _fail_key(seg)
+        rec = failures.get(key)
+        count = _fail_count(rec)
+        if count >= max_attempts:
+            # 历史遗留：失败已满 5 次但还没归入放弃清单
+            dead[key] = {"attempts": count, "failed_at": _fail_ts(rec) or time.time(),
+                         "reason": f"累计失败 {count} 次，放弃该段不再拉取"}
+            _giveup_log(f"放弃 {key}：累计失败 {count} 次（已达上限 {max_attempts}），不再拉取")
+            try:
+                atomic_write(dead_path, json.dumps(dead, ensure_ascii=False, indent=1))
+            except OSError as err:
+                log(f"  放弃清单写入跳过：{err}")
+            failed += 1
+            continue
+        if rec:
+            log(f"[{idx}/{len(segs)}] {start:%m-%d %H:%M:%S} 之前已失败 {count} 次，本次为第 {count + 1}/{max_attempts} 次尝试")
         log(f"[{idx}/{len(segs)}] {start:%m-%d %H:%M:%S} 时长 {duration}s -> {out_mp4}")
+
+        _save_state()
         good = False
-        # 原始交织流（实测 98% 绿帧）只落中间目录，用完必删：
-        # 就算进程被中断，也不会在 /media 里留一个点开全是绿的 .mkv。
+        err_msg = ""
         td = tempfile.mkdtemp(prefix="ezviz_pull_", dir=str(work_root))
         try:
             raw_mkv = Path(td) / f"{stem}.mkv"
-            for attempt in range(1, args.retry + 2):
+            try:
                 try:
-                    try:
-                        date_dir.mkdir(parents=True, exist_ok=True)
-                    except (PermissionError, OSError) as err:
-                        raise RuntimeError(
-                            f"{date_dir} 不可写（{err}）：请检查挂载点是否在线"
-                        ) from None
-                    raw_mkv.unlink(missing_ok=True)
-                    ps_path = Path(td) / f"{stem}.ps"
-                    try:
-                        # 每段重新取一次端点：连续用同一会话标识容易被服务器判占用
-                        ep = session.endpoint(cred["device_serial"])
-                        endpoint = ep
-                    except Exception as err:  # noqa: BLE001
-                        log(f"  刷新取流会话失败：{err}")
-                    try:
-                        blob = _pull_playback(
-                            endpoint, seg["start"], seg["end"],
-                            max_bytes=args.max_bytes,
-                        )
-                    except _VmtBusy as busy:
-                        log(f"  通道占用（{busy}），记为失败，{args.retry_wait}s 后再补")
-                        raise
-                    if len(blob) < MIN_RAW_BYTES:
-                        raise ChannelUnavailable(
-                            f"回放没取到数据（{len(blob)} B，该时刻可能无录像）"
-                        )
-                    ps_path.write_bytes(blob)
-                    log(f"  取到码流 {len(blob)} B")
-                    audio_present = pull_raw(ffmpeg, str(ps_path), raw_mkv, duration)
-                    if not raw_mkv.exists() or raw_mkv.stat().st_size < MIN_RAW_BYTES:
-                        size = raw_mkv.stat().st_size if raw_mkv.exists() else 0
-                        raise ChannelUnavailable(f"回放流无数据/仅提示图（{size} B）")
-                    info = probe_stream(ffmpeg, raw_mkv)
-                    if is_placeholder(info):
-                        raise ChannelUnavailable(f"只拿到 512x288 提示流（{info[:70]}）")
-                    log(f"  原件 {raw_mkv.stat().st_size} B | {info[:100]} | 音轨 {audio_present}")
-                    # App 中转通道给的是 MPEG-PS，上下两摄是各自独立的视频轨，
-                    # 与早期 FLV 单轨交织流不同 —— 不拆交织，直接按画幅认出两条轨。
-                    tracks = detect_tracks(raw_mkv, ffmpeg)
-                    up_idx, down_idx = pick_tracks(tracks)
-                    h265, desc = dump_track(ffmpeg, raw_mkv, up_idx, Path(td) / "up.h265")
-                    down_h265 = None
-                    if down_idx is not None:
-                        down_h265, _ = dump_track(
-                            ffmpeg, raw_mkv, down_idx, Path(td) / "down.h265"
-                        )
-                    log(f"  轨道：上摄 #{up_idx}"
-                        + (f" / 下摄 #{down_idx}" if down_idx is not None else "（未找到下摄）")
-                        + f"，上摄 {desc}")
-                    # 音轨单独抽出来重新 mux：拆流只动视频轨，音轨原地保留会与
-                    # 重编码后的时长对不齐（-shortest 会截掉尾巴）。
-                    audio_m4a = None
-                    if audio_present and not args.no_audio:
-                        audio_m4a = Path(td) / f"{stem}.m4a"
-                        if not extract_audio(ffmpeg, raw_mkv, audio_m4a):
-                            log("  音轨抽取失败，本段退化为无声音（不影响画面）")
-                            audio_m4a = None
-                    dual_done = False
-                    if args.dual_road and down_h265 is not None:
-                        try:
-                            n_up, g_up = green_frame_ratio(ffmpeg, h265)
-                            n_dn, g_dn = green_frame_ratio(ffmpeg, down_h265)
-                            if n_up < 15 or g_up > 0.02 or n_dn < 15 or g_dn > 0.02:
-                                raise RuntimeError(
-                                    f"轨道不干净（上 {n_up} 帧/绿 {g_up * 100:.1f}%，"
-                                    f"下 {n_dn} 帧/绿 {g_dn * 100:.1f}%）"
-                                )
-                            has_audio = to_playable_dual(
-                                ffmpeg, h265, down_h265, out_mp4, audio_m4a,
-                                width=args.dual_width
-                            )
-                            desc = f"双路上下拼合 上摄 {n_up} 帧 + 下摄 {n_dn} 帧"
-                            dual_done = True
-                        except Exception as err:  # noqa: BLE001 - 双路失败退单路，别丢片
-                            log(f"  双路拼合失败，回退单路上摄：{err}")
-                    if not dual_done:
-                        has_audio = to_playable(ffmpeg, h265, out_mp4, audio_m4a)
-                    # 成品逐帧兜底：拆流选错路 / 编码异常时，绿片绝不落到交付目录
-                    n, green = green_frame_ratio(ffmpeg, out_mp4)
-                    if n == 0 or green > 0.02:
-                        out_mp4.unlink(missing_ok=True)
-                        raise RuntimeError(
-                            f"成品逐帧自检不合格（{n} 帧 / 绿帧 {green * 100:.2f}%）"
-                        )
-                    log(
-                        f"  完成 {out_mp4.stat().st_size} B（{desc}，15fps H.264"
-                        f"{' + AAC' if has_audio else ''}，逐帧绿 {green * 100:.2f}%）"
+                    date_dir.mkdir(parents=True, exist_ok=True)
+                except (PermissionError, OSError) as err:
+                    raise RuntimeError(
+                        f"{date_dir} 不可写（{err}）：请检查挂载点是否在线"
+                    ) from None
+                raw_mkv.unlink(missing_ok=True)
+                ps_path = Path(td) / f"{stem}.ps"
+                try:
+                    # 每段重新取一次端点：连续用同一会话标识容易被服务器判占用
+                    endpoint = session.endpoint(cred["device_serial"])
+                except Exception as err:  # noqa: BLE001
+                    log(f"  刷新取流会话失败：{err}")
+                blob = _pull_playback(
+                    endpoint, seg["start"], seg["end"],
+                    max_bytes=args.max_bytes,
+                )
+                if len(blob) < MIN_RAW_BYTES:
+                    raise ChannelUnavailable(
+                        f"回放没取到数据（{len(blob)} B，该时刻可能无录像）"
                     )
-                    if not args.no_index:
-                        mark_clean(root, out_mp4, n, green, 0, has_audio)
-                    if args.keep_raw:
-                        shutil.copyfile(raw_mkv, keep_mkv)
-                    good = True
-                    break
-                except ChannelUnavailable as err:
-                    log(f"  本段没有可用录像：{err}")
-                    log(f"  记失败，{args.retry_wait}s 后再补下一段")
-                    pull_status.note(error_kind="placeholder", error=str(err)[:300])
-                    break
-                except Exception as err:  # noqa: BLE001 - 单段失败不能中断整批
-                    log(f"  第 {attempt} 次失败：{err}")
-                    pull_status.note(error_kind="other", error=str(err)[:300])
-                    if attempt <= args.retry:
-                        time.sleep(args.retry_wait * attempt)
+                ps_path.write_bytes(blob)
+                log(f"  取到码流 {len(blob)} B")
+                audio_present = pull_raw(ffmpeg, str(ps_path), raw_mkv, duration)
+                if not raw_mkv.exists() or raw_mkv.stat().st_size < MIN_RAW_BYTES:
+                    size = raw_mkv.stat().st_size if raw_mkv.exists() else 0
+                    raise ChannelUnavailable(f"回放流无数据/仅提示图（{size} B）")
+                info = probe_stream(ffmpeg, raw_mkv)
+                if is_placeholder(info):
+                    raise ChannelUnavailable(f"只拿到 512x288 提示流（{info[:70]}）")
+                log(f"  原件 {raw_mkv.stat().st_size} B | {info[:100]} | 音轨 {audio_present}")
+                # App 中转通道给的是 MPEG-PS，上下两摄是各自独立的视频轨，
+                # 直接按画幅认出两条轨（竖屏=上摄人脸，横屏=下摄俯拍）。
+                tracks = detect_tracks(raw_mkv, ffmpeg)
+                up_idx, down_idx = pick_tracks(tracks)
+                h265, desc = dump_track(ffmpeg, raw_mkv, up_idx, Path(td) / "up.h265")
+                down_h265 = None
+                if down_idx is not None:
+                    down_h265, _ = dump_track(
+                        ffmpeg, raw_mkv, down_idx, Path(td) / "down.h265"
+                    )
+                log(f"  轨道：上摄 #{up_idx}"
+                    + (f" / 下摄 #{down_idx}" if down_idx is not None else "（未找到下摄）")
+                    + f"，上摄 {desc}")
+                audio_m4a = None
+                if audio_present and not args.no_audio:
+                    audio_m4a = Path(td) / f"{stem}.m4a"
+                    if not extract_audio(ffmpeg, raw_mkv, audio_m4a):
+                        log("  音轨抽取失败，本段退化为无声音（不影响画面）")
+                        audio_m4a = None
+                dual_done = False
+                if args.dual_road and down_h265 is not None:
+                    try:
+                        n_up, g_up = green_frame_ratio(ffmpeg, h265)
+                        n_dn, g_dn = green_frame_ratio(ffmpeg, down_h265)
+                        if n_up < 15 or g_up > 0.02 or n_dn < 15 or g_dn > 0.02:
+                            raise RuntimeError(
+                                f"轨道不干净（上 {n_up} 帧/绿 {g_up * 100:.1f}%，"
+                                f"下 {n_dn} 帧/绿 {g_dn * 100:.1f}%）"
+                            )
+                        has_audio = to_playable_dual(
+                            ffmpeg, h265, down_h265, out_mp4, audio_m4a,
+                            width=args.dual_width
+                        )
+                        desc = f"双路上下拼合 上摄 {n_up} 帧 + 下摄 {n_dn} 帧"
+                        dual_done = True
+                    except Exception as err:  # noqa: BLE001 - 双路失败退单路，别丢片
+                        log(f"  双路拼合失败，回退单路上摄：{err}")
+                if not dual_done:
+                    has_audio = to_playable(ffmpeg, h265, out_mp4, audio_m4a)
+                # 成品逐帧兜底：拆流选错路 / 编码异常时，绿片绝不落到交付目录
+                n, green = green_frame_ratio(ffmpeg, out_mp4)
+                if n == 0 or green > 0.02:
+                    out_mp4.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"成品逐帧自检不合格（{n} 帧 / 绿帧 {green * 100:.2f}%）"
+                    )
+                log(
+                    f"  完成 {out_mp4.stat().st_size} B（{desc}，15fps H.264"
+                    f"{' + AAC' if has_audio else ''}，逐帧绿 {green * 100:.2f}%）"
+                )
+                if not args.no_index:
+                    mark_clean(root, out_mp4, n, green, 0, has_audio)
+                if args.keep_raw:
+                    shutil.copyfile(raw_mkv, keep_mkv)
+                good = True
+            except ChannelUnavailable as err:
+                err_msg = f"该时刻没有可用录像：{err}"
+                log(f"  {err_msg}")
+                pull_status.note(error_kind="placeholder", error=str(err)[:300])
+            except _VmtBusy as busy:
+                err_msg = f"通道占用：{busy}"
+                log(f"  {err_msg}")
+                pull_status.note(error_kind="other", error=str(err_msg)[:300])
+            except Exception as err:  # noqa: BLE001 - 单段失败不能中断整批
+                err_msg = str(err)
+                log(f"  {err_msg}")
+                pull_status.note(error_kind="other", error=err_msg[:300])
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
-        key = start.strftime("%Y-%m-%d/%H%M%S")
+        now_ts = time.time()
         if good:
             failures.pop(key, None)
+            dead.pop(key, None)
             ok += 1
             pull_status.mark_ok()
             pull_status.note(result="ok")
-            if idx < len(segs):
-                time.sleep(args.cooldown)
-        else:
-            failures[key] = time.time()
-            failed += 1
             try:
-                out_mp4.unlink(missing_ok=True)
-            except OSError:
-                pass
+                atomic_write(fail_path, json.dumps(failures, ensure_ascii=False))
+                atomic_write(dead_path, json.dumps(dead, ensure_ascii=False, indent=1))
+            except OSError as err:
+                log(f"  状态文件写入跳过：{err}")
             if idx < len(segs):
-                log(f"  失败冷却 {args.retry_wait}s 后再补下一段")
-                time.sleep(args.retry_wait)
+                log(f"  成功冷却 {args.cooldown}s 后再补下一段")
+                time.sleep(args.cooldown)
+            continue
+
+        # ---- 失败：累计次数 +1；满 5 次记日志放弃，否则等下一个 10 分钟 tick 再试 ----
+        try:
+            out_mp4.unlink(missing_ok=True)
+        except OSError:
+            pass
+        count += 1
+        failures[key] = {"ts": now_ts, "count": count, "error": err_msg[:200]}
+        failed += 1
         try:
             atomic_write(fail_path, json.dumps(failures, ensure_ascii=False))
         except OSError as err:
-            log(f"  失败降权记录写入跳过：{err}")
+            log(f"  失败记录写入跳过：{err}")
+        if count >= max_attempts:
+            dead[key] = {"attempts": count, "failed_at": now_ts,
+                         "reason": f"累计失败 {count} 次全部失败，放弃该段不再拉取；最后错误：{err_msg[:120]}"}
+            _giveup_log(f"放弃 {key}：累计失败 {count} 次全部失败，不再拉取（最后错误：{err_msg[:160]}）")
+            try:
+                atomic_write(dead_path, json.dumps(dead, ensure_ascii=False, indent=1))
+            except OSError as err:
+                log(f"  放弃清单写入跳过：{err}")
+        else:
+            log(f"  第 {count} 次失败（共 {max_attempts} 次），{retry_wait}s 后再拉取该段")
+        _save_state()
+        # 本轮不再继续下一段：一次只打一次取流，失败后留给下一次 tick（>=retry_wait 后）
+        break
 
     log(f"汇总：成功 {ok} / 跳过 {skipped} / 失败 {failed}，输出目录 {root}")
     pull_status.note(failed=failed, skipped=skipped)
-    if failed and not abort:
+    if failed:
         pull_status.note(result="fail")
-    if abort:
-        log("结论：回放通道当前不可用（非脚本故障），稍后低频重试即可")
-        return 2
     return 0 if failed == 0 else 1
 
 

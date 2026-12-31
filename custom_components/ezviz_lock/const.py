@@ -11,7 +11,7 @@ from __future__ import annotations
 
 DOMAIN = "ezviz_lock"
 NAME = "EZVIZ Lock"
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 
 # ---- 配置键 ----
 CONF_APP_KEY = "app_key"
