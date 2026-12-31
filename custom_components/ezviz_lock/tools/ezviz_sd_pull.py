@@ -144,7 +144,7 @@ except Exception:  # pragma: no cover - 单脚本部署
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ezviz_vtm import AppSession as _VtmSession, VmtBusy as _VmtBusy
 
-VERSION = "2026-12-31-retry5"
+VERSION = "2026-12-31-dedupe-slack90"
 
 DEFAULT_REGION_HOST = "https://open.ys7.com"
 REQUEST_TIMEOUT = 20
@@ -153,8 +153,9 @@ MIN_RAW_BYTES = 20_000
 MAX_LOG_BYTES = 5 * 1024 * 1024
 
 # 退出码：包装器据此决定要不要回退云端补录。
-#   0=有产出或已存在  1=部分失败  2=回放通道不可用  3=进程锁被占
+#   0=有产出或已存在  1=有段失败且无产出  2=回放通道不可用  3=进程锁被占
 #   4=环境不可用      5=节流跳过  6=本轮没有可补的段（告警锚点已全部落盘，不取流）
+#   7=既有产出又有段失败
 EXIT_NO_CLIP = 6
 
 # 下摄（B 路，1920x1080 横屏）的 VPS/SPS/PPS 参数集（原取自云脚本，现内置，不再依赖任何云函数）。
@@ -895,6 +896,11 @@ def _main() -> int:
                     help="已废弃（保留兼容，不再使用）：同一段改为 --max-attempts 次尝试、每次失败间隔 --retry-wait")
     ap.add_argument("--retry-wait", type=int, default=600,
                     help="失败后等待秒数（默认 600＝10 分钟）：失败后隔这么久才允许再拉同一段（由自动化每 10 分钟 tick 命中）")
+    ap.add_argument("--retry-slack", type=int, default=90,
+                    help="重试到期判定的余量秒数（默认 90）：失败距今 >= retry_wait-90 即视为到期，"
+                         "保证整分 tick 一定能命中，不再因慢失败被顺延到 20 分钟后")
+    ap.add_argument("--state-keep-days", type=int, default=7,
+                    help="失败/放弃记录保留天数（默认 7 天）：超期旧键自动清理，防止状态文件只增不减")
     ap.add_argument("--max-attempts", type=int, default=5,
                     help="同一段累计最多取流几次（默认 5，跨轮累计）；全部失败后记入 .pull_dead.json 与 ezviz_pull_giveup.log，不再拉取")
     ap.add_argument("--cooldown", type=int, default=180,
@@ -909,7 +915,11 @@ def _main() -> int:
                     help="只补指定段，逗号分隔 HHMMSS 或 'YYYY-MM-DD HHMMSS'（配合 --limit）")
     ap.add_argument("--event-priority", action="store_true",
                     help="优先补与开门时刻接近的段，让低频补录先产出开门录像")
+    ap.add_argument("--dedupe-window", type=int, default=45,
+                    help="同一次活动的去重窗口（秒，默认 45）：±该范围内已有成品就不再重复取流")
     ap.add_argument("--event-window", type=int, default=90, help="开门时刻匹配窗口（秒）")
+    ap.add_argument("--event-merge", type=int, default=20,
+                    help="相邻锚点合并阈值（秒，默认 20）：同一瞬间的开门与徘徊只取一次流")
     ap.add_argument("--lead", type=int, default=3,
                     help="回放窗口在事件时刻之前取几秒（默认 3）")
     ap.add_argument("--tail", type=int, default=9,
@@ -1078,33 +1088,86 @@ def _read_event_times(state_glob: str, lookback_s: int) -> list[int]:
                 times.append(int(ms))
     return sorted(set(times))
 
-def build_event_targets(times: list[int], root: Path, *, lead: int, tail: int) -> list[dict]:
+
+def _merge_close_anchors(times: list[int], gap_s: int = 20) -> list[tuple[int, int]]:
+    """把间隔小于 gap_s 的相邻锚点合并成一个「活动区间」：(最早时刻, 最晚时刻)。
+
+    同一瞬间集成可能分别记一条「门外开门」和一条「徘徊告警」，两者相差 1~18 秒，
+    对应的是同一段 SD 录像，分开取流只会得到内容重叠的两份片。
+    合并后取最早时刻做窗口起点、最晚时刻做窗口终点，保证窗口仍覆盖整次活动。
+    """
+    if not times:
+        return []
+    gap_ms = max(0, int(gap_s)) * 1000
+    ordered = sorted(int(t) for t in times)
+    spans: list[tuple[int, int]] = [(ordered[0], ordered[0])]
+    for ms in ordered[1:]:
+        first, last = spans[-1]
+        if ms - last <= gap_ms:
+            spans[-1] = (first, ms)
+        else:
+            spans.append((ms, ms))
+    return spans
+
+def build_event_targets(times, root: Path, *, lead: int, tail: int,
+                        dedupe_window: int = 30) -> list[dict]:
     """把事件时刻变成待补目标：以开门时刻为锚点，向前 lead 秒、向后 tail 秒。
 
-    不再有「段清单」，所以「已补过」按落盘文件判断：
-    ``<日期>/<HHMMSS>_sd.mp4``（历史遗留的 ``_cloud.mp4`` 同名时刻也算已有）存在且够大即视为完成。
+    ``times`` 可以是纯时刻列表，也可以是 :func:`_merge_close_anchors` 给出的
+    ``(最早, 最晚)`` 活动区间。不再有「段清单」，所以「已补过」按落盘文件判断：
+    同名 ``_sd.mp4`` / 历史遗留 ``_cloud.mp4`` 存在且够大即完成；另外同日目录里
+    任何起始时刻落在 ±dedupe_window 秒内、大小合格的片也算已有（同一活动只出一份片）。
     """
     targets: list[dict] = []
-    for ms in times:
-        start = datetime.fromtimestamp(ms / 1000) - timedelta(seconds=lead)
-        end = start + timedelta(seconds=lead + tail)
+    for item in times:
+        if isinstance(item, (tuple, list)):
+            first_ms, last_ms = int(item[0]), int(item[1])
+        else:
+            first_ms = last_ms = int(item)
+        start = datetime.fromtimestamp(first_ms / 1000) - timedelta(seconds=lead)
+        end = datetime.fromtimestamp(last_ms / 1000) + timedelta(seconds=tail)
         stem = start.strftime("%H%M%S")
         date_dir = root / start.strftime("%Y-%m-%d")
         done = False
+        existing = None
         for suffix in ("_sd.mp4", "_cloud.mp4"):
             probe = date_dir / (stem + suffix)
             if probe.is_file() and probe.stat().st_size > MIN_RAW_BYTES:
                 done = True
                 break
+        if not done and dedupe_window >= 0:
+            existing = _clip_near(date_dir, first_ms, last_ms, dedupe_window)
+            done = existing is not None
         targets.append({
-            "moment": ms,
+            "moment": first_ms,
             "start": start,
             "end": end,
             "stem": stem,
             "date_dir": date_dir,
             "done": done,
+            "dup_of": existing.name if existing is not None else None,
         })
     return targets
+
+
+def _clip_near(date_dir: Path, first_ms: int, last_ms: int,
+               window_s: int) -> Path | None:
+    """同日目录里是否已有覆盖这次活动的成品（±window_s 秒内起始的 _sd/_cloud 片）。"""
+    if not date_dir.is_dir():
+        return None
+    lo = min(first_ms, last_ms) - window_s * 1000
+    hi = max(first_ms, last_ms) + window_s * 1000
+    day = date_dir.name
+    for suffix in ("_sd.mp4", "_cloud.mp4"):
+        for p in date_dir.glob("??????" + suffix):
+            try:
+                s = datetime.strptime(f"{day} {p.name[:6]}", "%Y-%m-%d %H%M%S")
+            except ValueError:
+                continue
+            ms = int(s.timestamp() * 1000)
+            if lo <= ms <= hi and p.stat().st_size > MIN_RAW_BYTES:
+                return p
+    return None
 
 
 def find_other_clip(root: Path, start: datetime, suffix: str,
@@ -1178,6 +1241,42 @@ def _giveup_log(msg: str) -> None:
         pass
 
 
+def _prune_state(failures: dict, dead: dict, now_s: float,
+                 keep_days: int = 7) -> tuple[int, int]:
+    """清掉过期的失败/放弃记录，防止两个状态文件只增不减。
+
+    - 键里的日期早于 (今天 - keep_days) 的一律删除（近 24h 锚点不可能再命中这些键）；
+    - 时间戳（ts / failed_at）早于 keep_days 天的也删除（防时间戳与键日期不符的脏记录）；
+    - 已进入放弃清单的失败计数没有意义，顺手删掉。
+    """
+    cutoff = now_s - max(1, keep_days) * 86400
+    oldest_day = (datetime.fromtimestamp(cutoff)).strftime("%Y-%m-%d")
+
+    def _stale(key: str, rec) -> bool:
+        day = key.split("/", 1)[0]
+        if day < oldest_day:
+            return True
+        ts = _fail_ts(rec)
+        if isinstance(rec, dict) and rec.get("failed_at"):
+            try:
+                ts = max(ts, float(rec.get("failed_at")))
+            except (TypeError, ValueError):
+                pass
+        return bool(ts) and ts < cutoff
+
+    nf = 0
+    for k in list(failures):
+        if _stale(k, failures[k]) or k in dead:
+            failures.pop(k, None)
+            nf += 1
+    nd = 0
+    for k in list(dead):
+        if _stale(k, dead[k]):
+            dead.pop(k, None)
+            nd += 1
+    return nf, nd
+
+
 def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
     global _pull_playback
     if _pull_playback is None:
@@ -1186,9 +1285,15 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
 
     # 以本地记录的「门外开门 / 徘徊」事件时刻为锚点，逐次请求该时刻附近一小段回放。
     # 室内开门（open_type=5）物理上没有门外画面，已在 _read_event_times 里过滤掉，不取流。
-    times = _read_event_times(state_glob, args.hours * 3600)
-    log(f"设备 {cred['device_serial']}：近 {args.hours}h 记录到 {len(times)} 个可补事件（已排除室内开门/关门）")
-    targets = build_event_targets(times, root, lead=args.lead, tail=args.tail)
+    raw_times = _read_event_times(state_glob, args.hours * 3600)
+    # 同一个「门口活动」常被集成记成相邻两条锚点（人脸开门 + 紧随的徘徊告警），
+    # 实测只差 2~18 秒。相邻锚点间隔小于 --event-merge 时合并成一个，避免重复取流与重复出片。
+    times = _merge_close_anchors(raw_times, args.event_merge)
+    log(f"设备 {cred['device_serial']}：近 {args.hours}h 记录到 {len(times)} 个可补事件"
+        f"（已排除室内开门/关门；原始锚点 {len(raw_times)} 个，"
+        f"{args.event_merge}s 内合并 {len(raw_times) - len(times)} 个）")
+    targets = build_event_targets(times, root, lead=args.lead, tail=args.tail,
+                                  dedupe_window=int(getattr(args, "dedupe_window", 45)))
     pending = [t for t in targets if not t["done"]]
     log(f"其中待补 {len(pending)} 个（已有 {len(targets) - len(pending)} 个）")
     segs = targets  # 后面的循环统一按目标处理
@@ -1215,6 +1320,17 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         dead = {}
     max_attempts = max(1, int(getattr(args, "max_attempts", 5) or 5))
     retry_wait = max(0, int(args.retry_wait))
+    # 状态文件只增不减会越滚越大：按 --state-keep-days（默认 7 天）清掉过期记录
+    _pruned_f, _pruned_d = _prune_state(
+        failures, dead, time.time(), int(getattr(args, "state_keep_days", 7) or 7))
+    if _pruned_f or _pruned_d:
+        log(f"  清理过期状态：失败记录 -{_pruned_f} 条 / 放弃清单 -{_pruned_d} 条"
+            f"（保留最近 {int(getattr(args, 'state_keep_days', 7) or 7)} 天）")
+        try:
+            atomic_write(fail_path, json.dumps(failures, ensure_ascii=False))
+            atomic_write(dead_path, json.dumps(dead, ensure_ascii=False, indent=1))
+        except OSError as err:
+            log(f"  状态文件写入跳过：{err}")
 
     if args.at:
         wanted = {x.strip() for x in args.at.split(",") if x.strip()}
@@ -1245,8 +1361,11 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         return 0
 
     now_s = time.time()
-    # tick 在整分 :00 触发，上次取流/失败常落在 :02 前后，给 30s 余量，避免差几秒被判成「未到期」
-    retry_due_s = max(0, retry_wait - 30)
+    # tick 在整分 :00 触发，而失败落在 tick 后几秒到几十秒（慢失败可到 45s 以上）。
+    # 留 90s 余量（--retry-slack）：只要失败时间距今 >= retry_wait-90，本轮就判「到期」，
+    # 下一次 10 分钟 tick 一定能命中，不再出现「慢失败被顺延到 20 分钟后」的抖动（旧值 30s 会抖）。
+    retry_slack = max(0, int(getattr(args, "retry_slack", 90) or 0))
+    retry_due_s = max(0, retry_wait - retry_slack)
 
     # 还没满 5 次的段按 10 分钟节奏重试：未到 --retry-wait 的暂时不算（留到下一次 tick）。
     def _cooling(t: dict) -> bool:
@@ -1260,15 +1379,26 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
     ready = [t for t in pending if not _cooling(t)]
     if len(ready) != len(pending):
         log(f"  冷却中跳过 {len(pending) - len(ready)} 段（距上次失败不足 {retry_wait}s，留到下次）")
-    # 到期重试的段排到新段前面：失败段按 10 分钟节奏重试，不被不断出现的新事件挤掉
-    due_list = [t for t in ready if _fail_count(failures.get(_fail_key(t))) > 0]
+    # 新段优先（新开门要尽快出片）；到期重试段只保留 1 个名额（limit>=2 时），
+    # 避免旧失败段永远排在新事件前面；fresh 不足时其余名额都给到期重试。
     fresh_list = [t for t in ready if _fail_count(failures.get(_fail_key(t))) == 0]
-    ranked = due_list + fresh_list
-    if due_list:
-        log(f"  到期重试 {len(due_list)} 段优先于新段 {len(fresh_list)} 段")
+    due_list = [t for t in ready if _fail_count(failures.get(_fail_key(t))) > 0]
     if args.event_priority or args.at:
-        segs = ranked[: args.limit] if args.limit else ranked
+        lim = int(args.limit or 0)
+        if fresh_list and due_list and lim:
+            reserve = 1 if lim >= 2 else 0
+            take_fresh = fresh_list[: lim - reserve]
+            take_due = due_list[: max(0, lim - len(take_fresh))]
+            log(f"  新段 {len(fresh_list)} 个优先出片，到期重试 {len(due_list)} 个保留 {len(take_due)} 个名额")
+            segs = take_fresh + take_due
+        elif fresh_list:
+            segs = fresh_list[:lim] if lim else fresh_list
+            if due_list:
+                log(f"  新段 {len(fresh_list)} 个优先，到期重试 {len(due_list)} 个排队等名额")
+        else:
+            segs = due_list[:lim] if lim else due_list
     else:
+        ranked = fresh_list + due_list
         segs = ranked[-args.limit :] if args.limit else ranked
     if not segs:
         log(f"没有可补录像（待补 {len(pending)} 段均在冷却/已处理），结束（退出码 {EXIT_NO_CLIP}）")
@@ -1336,6 +1466,10 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         keep_mkv = date_dir / f"{stem}.mkv"   # 仅 --keep-raw 时才复制回交付目录
         if out_mp4.exists() and out_mp4.stat().st_size > MIN_RAW_BYTES:
             log(f"[{idx}/{len(segs)}] {stem} 已存在，跳过")
+            skipped += 1
+            continue
+        if seg.get("dup_of"):
+            log(f"[{idx}/{len(segs)}] {stem} 该活动已有成片 {seg['dup_of']}，跳过（不重复取流）")
             skipped += 1
             continue
 
@@ -1512,6 +1646,9 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
     pull_status.note(failed=failed, skipped=skipped)
     if failed:
         pull_status.note(result="fail")
+    # 7 = 本轮既有产出又有失败（包装器据此不再笼统写「SD 未产出」）
+    if failed and ok:
+        return 7
     return 0 if failed == 0 else 1
 
 
