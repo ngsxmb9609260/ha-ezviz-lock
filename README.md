@@ -1,9 +1,12 @@
 # EZVIZ Lock · 萤石智能门锁 Home Assistant 集成
 
 > 通过 HACS 安装。把萤石智能门锁的**开门记录、抓拍、徘徊告警**接进 Home Assistant，
-> 并把**门锁本地 SD 卡录像 / 萤石云存储回放**拉回 HAOS、清洗成浏览器可直接播放的
-> H.264 mp4（v1.3.0 起双摄像头上下拼合、带 AAC 音轨；v1.4.0 起 SD 卡为主链路、
-> 云端只做兜底，两条链路同样双路 + 声音）。
+> 并把**门锁本地 SD 卡录像**拉回 HAOS、清洗成浏览器可直接播放的
+> H.264 mp4（v1.3.0 起双摄像头上下拼合、带 AAC 音轨）。
+>
+> **v2.0.3 起只走本地 SD 卡取流**：云端回放兜底（`ezviz_cloud_pull`）已彻底移除，
+> 取流失败不再切云端；室内开门（`open_type=5`）没有门外画面，不再触发取流；
+> 同一段失败隔 10 分钟重试、累计 5 次仍失败则写入放弃清单并记日志，之后不再拉。
 
 本仓库由一套已在真机长期运行的集成原样打包而成，**不含任何 AppKey / AppSecret / 令牌 / 内网地址**。
 凭据在配置流程里填写，保存在 HA 自己的 `.storage` 中。
@@ -79,11 +82,12 @@ A 路重编码成品逐帧 0.00% 绿。软解 / 硬解 / `+genpts` / `ignore_err
 | 打包源码 | 从 HAOS `/config` 经 SSH + tar 拉回 19 个文件，逐个 md5 与远端一致 |
 | 视频清洗 | 连续 14 段补录全部逐帧 **0.00% 绿**；成片 `h264 High 1504x1968`，浏览器可播 |
 | 自动认领 | 集成按 SD 段起点与开门时刻偏差 1/2/2/3/5/12 秒正确挂载；±30s 窗口修掉了「晚 58 秒的错片」 |
-| 调度 | `shell_command` 调用 0.01 秒返回，后台 78 秒拉完一段；30 分钟兜底自然触发、事件触发节流拦截均实测 |
+| 调度 | `shell_command` 调用 0.01 秒返回，后台 78 秒拉完一段；定时轮到点触发、事件触发节流拦截均实测 |
 | 冷却 | 短时间高频取流会触发回放 URL 404，脚本整批中止并降权重试，**不猛打设备** |
-| 云回放 | `recType=1` 索引 + `type=3` FLV 取流，成品 `h264 + aac`、逐帧 0% 绿；开门记录自动从 SD 片升级为云片 |
+| 云回放（历史） | `recType=1` 索引 + `type=3` FLV 取流，成品 `h264 + aac`、逐帧 0% 绿；**v2.0.3 起该链路与云端兜底已移除**，仅保留历史实测记录 |
 | 双路拼合 | 现网 **19 张 `_cloud.mp4` 全部 `720×1348`**（上摄在上 / 下摄在下）+ AAC、逐帧 0% 绿，19/19 独立复核 PASS；v1.3.1 把 89 个单路/绿屏片（约 254 MB）**真删**（不留 `.trash`），白名单只留双路，徘徊有录像的 11 条全部为双路 |
-| SD 优先（v1.4.0） | `run_ezviz_pull.sh` 先跑 SD 直取、失败自动改走云端；**SD 侧也保留 AAC 音轨并出上下双路**（真实段实测 `720×1348` + AAC 16kHz mono、逐帧 0% 绿、227 帧解码零错误）；两条链路按 ±15 秒去重，同一事件只出一份片 |
+| SD 优先（v1.4.0） | `run_ezviz_pull.sh` 先跑 SD 直取、失败自动改走云端（**v2.0.3 已去掉兜底**）；**SD 侧也保留 AAC 音轨并出上下双路**（真实段实测 `720×1348` + AAC 16kHz mono、逐帧 0% 绿、227 帧解码零错误） |
+| 仅本地取流（v2.0.3） | 去掉云端兜底后逐轮实测：无待补时 `rc=6` 直接退出、不唤醒门锁；室内开门/关门从锚点里排除（近 24h 8 个锚点全部命中、待补 0）；离线单测模拟 10 分钟 tick，验证失败段累计 5 次后进 `.pull_dead.json` 并写 `ezviz_pull_giveup.log`、之后不再取流 |
 | 依赖 | 运行链路零依赖 Samba；SSH 只作维护通道 |
 
 **未验证 / 必须知道**：
@@ -92,7 +96,7 @@ A 路重编码成品逐帧 0.00% 绿。软解 / 硬解 / `+genpts` / `ignore_err
 2. 其它 HA 版本、其它萤石门锁型号、**多台门锁并发**、长时间 `--watch` 稳定性，均未验证。
 3. 浏览器端 `<video>` 首帧渲染、iframe 面板高度只在本机浏览器看过，未做跨浏览器验证。
 4. 「开门瞬间」实时抓录链路（另起实验页那条）**不在本集成内**；SD 链路是**事后回放拉取**、
-   按时间就近匹配，云回放链路是 `type=3` 云存储录像，同样事后取流，都不保证正好拍到开门那一下
+   按时间就近匹配（历史云回放链路是 `type=3` 云存储录像，同样事后取流，v2.0.3 已停用），都不保证正好拍到开门那一下
    （实测云段起点与开门时刻多在 0~2 秒内）。
 5. B 路已确证是**下摄 1920×1080 帧**被塞进只带一套 1504×1968 SPS 的 HEVC 流，导致按错误画幅
    解码全绿；**不是加密、不是跨路预测**。修复用的一次 App 导出参数集只在同型号同固件上实测过，
@@ -215,13 +219,18 @@ cp /config/custom_components/ezviz_lock/www/door-lock-view.js /config/www/ezviz_
 shell_command:
   ezviz_sd_pull: >-
     /bin/sh /config/custom_components/ezviz_lock/tools/run_ezviz_pull.sh
-    --bg --limit 1 --event-priority
+    --bg --limit 3 --event-priority --min-interval 1800 --retry-wait 600 --max-attempts 5
 ```
 
-`--bg` 让脚本脱离会话后台跑——单段实测要 60~90 秒，而 `shell_command` 有内置 60 秒超时，
-前台跑会被 kill 留下半截文件。包装器用 `setsid`，HA 重启也不打断正在跑的转码。
+- `--bg` 让脚本脱离会话后台跑——单段实测要 60~90 秒，而 `shell_command` 有内置 60 秒超时，
+  前台跑会被 kill 留下半截文件。包装器用 `setsid`，HA 重启也不打断正在跑的转码。
+- `--retry-wait 600`：失败段隔 600 秒（10 分钟）再试；`--max-attempts 5`：累计 5 次仍失败就放弃并写日志；
+  `--min-interval 1800`：普通轮次最小取流间隔 30 分钟（到期重试不受它限制）；
+  `--limit 3`：每轮最多 3 段（失败即 break，实际一轮通常只打一次取流）。
+- **改完 `shell_command` 一定要重载**：`开发者工具 → YAML → 重新加载 shell_command`（或重启 HA）。
+  HA 会缓存旧的 `shell_command` 参数，只改 `configuration.yaml` 不重载，定时轮仍会用旧参数启动。
 
-**② `automations.yaml`**：把 [`examples/automation_sd_pull.yaml`](examples/automation_sd_pull.yaml) 粘进去，
+**② `automations.yaml`**：把 [`examples/automation_sd_pull.yaml`](examples/automation_sd_pull.yaml) 粘进去（v2.0.3 起只有一条自动化：每 10 分钟 + 门外开门/徘徊触发），
 把里面的 `event.y3000fvx_plus_yourserial_door_open_event` 和
 `sensor.your_ezviz_lock_loiter_alerts_today` 换成自己的实体 ID。
 （也可以直接在 UI 里导入这段 YAML。）
@@ -245,12 +254,24 @@ FLV 回放 URL 变 HTTP 404，冷却约 15~20 分钟（确切成因未验证）�
 
 | 闸 | 值 | 作用 |
 |---|---|---|
-| 定时兜底 | 每 30 分钟 1 段 | 无人开门时也慢慢补齐历史 |
+| 定时轮 | 每 10 分钟 tick | 有到期重试段或新段就去补，无待补直接 `rc=6` 退出（不唤醒门锁） |
 | 事件触发延迟 | 180 秒 | 等设备把这段写进 SD 并同步回放索引 |
-| 脚本最小间隔 | 600 秒 | 挡住密集开门打爆通道（定时轮与事件轮共用） |
+| 最小取流间隔 | 1800 秒（30 分钟） | 挡住密集开门打爆通道；**到期重试不受此限** |
+| 失败重试等待 | 600 秒（10 分钟） | 同一段两次尝试之间至少隔 10 分钟（留 30 秒余量，tick 整分触发不会误判） |
+| 成功段间冷却 | 180 秒 | 一段拉完等 3 分钟再拉下一段 |
+| 累计失败上限 | 5 次 | 满 5 次写 `.pull_dead.json` + `/config/logs/ezviz_pull_giveup.log`，此后不再拉 |
 | 进程锁 | `fcntl.flock` 非阻塞 | 防并发叠加取流 |
 
-> 600 秒必须**小于** 30 分钟定时周期，否则定时轮会被自己上一轮挡住。
+**v2.0.3 新语义**（取代 v1.4.0 的 30 分钟兜底 / 600 秒节流）：
+
+- 每轮每段**只尝试一次**，失败计数（`.pull_state.json` 的 `failures`，key 为 `<日期>/<HHMMSS>`）
+  跨轮累计；上次失败距今不足 `retry_wait - 30` 秒的段处于冷却，本轮跳过。
+- 排序：**到期要重试的段优先于新段**；失败的段本轮立即 `break`，一轮只打一次取流。
+- 失败满 5 次不再尝试，也不再进事件锚点池；日志在 `ezviz_sd_pull.log` 里能看到
+  `第 N 次失败（共 5 次），600s 后再拉取该段` / `放弃 ...`。
+- 无待补时惰性退出（不建会话、不请求门锁回放地址），避免白白唤醒设备。
+- **室内开门 `open_type=5`（`event_type: open_inside`）与关门 `open_type=9`（`open_close`）不取流**——
+  门外摄像头没画面；自动化条件与脚本锚点过滤两头都做了。
 
 ### 6.4 验收
 
@@ -268,133 +289,111 @@ tail -f /config/logs/ezviz_sd_pull.log
 `usable_for_open=true` 且 size/md5 与真实文件一致的片才会被前端认领。
 想换落盘目录，给 `shell_command` 加 `EZVIZ_DEST=/media/你想要的目录`。
 
-退出码：`0` 全成功 / `1` 有单段失败 / `2` 通道不可用整批中止 /
-`3` 已有实例在跑 / `4` 自检不过 / `5` 未到最小间隔被节流。
+退出码：`0` 全成功 / `1` 有段本轮失败或已达 5 次放弃 / `2` 没建起取流会话 /
+`3` 已有实例在跑 / `4` 自检不过 / `5` 未到最小间隔被节流 / `6` 没有可补的段
+（v2.0.3 起 rc=1/2/5/6 都**只记日志**：`SD 未产出（rc=N），仅本地取流，不做云端兜底`，不再兜底）。
 
-### 6.5 云存储录像补录（`type=3`，开门瞬间 + 声音）
+### 6.5 云端取流：v2.0.3 起已移除（仅存档）
 
-如果设备开通了萤石**云存储**，可以额外启用一条更精确的补录链路。它和 SD 链路**完全独立**
-（不同脚本、不同日志、不同锁/节流状态），共用同一份 `clean_clips.json` 白名单：
+v1.4.0 曾把**萤石云存储回放**（`type=3`，`ezviz_cloud_pull.py` / `run_ezviz_cloud_pull.sh`）作为
+SD 取流失败时的兜底。**v2.0.3 起这条链路与兜底逻辑全部移除**：
 
-| 对比 | SD 回放 (`type=2`) | 云回放 (`type=3`) |
+- `configuration.yaml` 不再有 `ezviz_cloud_pull` / `ezviz_cloud_pull_check` 两个 `shell_command`；
+- `automations.yaml` 里 `门锁云录像补录（慢兜底）` 那条自动化已删除；
+- `run_ezviz_pull.sh` 不再在 rc=1/2/5/6 时切云端，只记一行
+  `SD 未产出（rc=N），仅本地取流，不做云端兜底` 然后原样退出；
+- `ezviz_sd_pull.py` 不再 `import ezviz_cloud_pull` 取参数集，下摄参数集已内置（见 §6.6）。
+
+仓库 `tools/` 与 HAOS `/config/scripts/` 里的 `ezviz_cloud_pull.py` / `run_ezviz_cloud_pull.sh`
+**暂时保留**（已被任何配置引用，不再参与取流；删掉也不影响功能），历史产出的
+`<HHMMSS>_cloud.mp4` 仍可被集成认领播放。
+
+历史数据供参考：
+
+| 对比 | SD 回放 (`type=2`) | 云回放 (`type=3`，已停用) |
 |---|---|---|
 | 数据源 | 门锁本地 SD 卡，需设备在线配合 | 云端已存好的事件短片，不打扰设备 |
 | 时间点 | 段起点与开门差 1~12 秒，需 ±30 秒窗口校对 | 事件触发即生成，实测多数只差 0~2 秒 |
-| 音轨 | **无** | **AAC 16 kHz mono**（成品保留） |
-| 通道冷却 | 连续 12~14 段后必 404，需 15~20 分钟冷却 | 实测连续 4 段未见冷却（长期上限未验证） |
+| 音轨 | AAC 16 kHz mono（v1.4.0 起保留） | AAC 16 kHz mono |
 | 产出 | `<HHMMSS>_sd.mp4` | `<HHMMSS>_cloud.mp4` |
 
-**配置**：把 [`examples/configuration.yaml`](examples/configuration.yaml) 里的
-`ezviz_cloud_pull` / `ezviz_cloud_pull_check` 两个子项合并进 `shell_command:`，检查配置并重启 HA。
-自动化可照 [`examples/automation_sd_pull.yaml`](examples/automation_sd_pull.yaml) 复制一份，
-把 `shell_command.ezviz_sd_pull` 换成 `shell_command.ezviz_cloud_pull`、事件延迟由 180 秒缩到 **90 秒**。
+### 6.6 双路拼合（`--dual-road`，v2.0.3 起为默认）
 
-**验收**：
-
-```bash
-sudo python3 /config/custom_components/ezviz_lock/tools/ezviz_cloud_pull.py --dry-run --hours 24
-tail -f /config/logs/ezviz_cloud_pull.log
-```
-
-成品是 `h264 High 1504x1968 @15fps + aac LC 16kHz mono`，逐帧绿占比 0% 才登记白名单。
-集成侧 `_clip_rank()` 把 `_cloud.mp4` 排在 `_sd.mp4` 之前：同一条开门记录先挂 SD 片，
-云片补进来后**自动升级**，没有云片的记录保持原样，绝不用别时段的片顶替。
-
-> **已知边界**：云存储索引接口对长跨度查询会截断，脚本已按 6 小时分片查询合并，
-> 不要改回单次大范围查询。
-
-### 6.6 可选：双路拼合（`--dual-road`）
-
-云回放把**上摄 1504×1968 竖屏**与**下摄 1920×1080 横屏**两路帧奇偶交织进同一条
+SD 回放把**上摄 1504×1968 竖屏**与**下摄 1920×1080 横屏**两路帧奇偶交织进同一条
 HEVC 流，却只带一套 1504×1968 的 SPS —— 下摄帧按错误画幅解码必然全绿。这**不是加密、
 不是跨路预测**，帧数据本身完好（详见项目知识库 §23）。
 
-若你手上有萤石云 App「保存视频」导出的**下摄**文件（横屏 1920×1080），脚本内置了从该
-样本提取的 VPS/SPS/PPS。启用后成品变成
-**上摄在上 / 下摄在下**垂直拼合的 `720×1348 @15fps H.264 + AAC`
-（总宽可用 `--dual-width` 调整），两路逐帧 0% 绿。
-
-自 **v1.3.0** 起，仓库自带包装器默认开启双路，**不用改 configuration.yaml、不用重启 HA**：
+`ezviz_sd_pull.py` 内置了从 App 导出样本提取的 VPS/SPS/PPS（`B_ROAD_PARAMS_HEX`，按路号 32/33/34 存），
+不再从云脚本 import。包装器 `run_ezviz_pull.sh` 默认 `SD_DUAL=1`，补录调用自动追加
+`--dual-road --dual-width 720`，成品是**上摄在上 / 下摄在下**垂直拼合的
+`720×1348 @15fps H.264 + AAC`（总宽可用 `--dual-width` 调整），两路逐帧 0% 绿。
 
 ```sh
-# run_ezviz_cloud_pull.sh（tools/ 目录内）
-DUAL_ROAD=1   # 改成 0 即回退单路 A
+# run_ezviz_pull.sh（tools/ 目录内）
+SD_DUAL=1        # 1=双路（默认）；改成 0 即回退单路 A，便于排查
+SD_DUAL_WIDTH=720
 ```
 
-- 脚本层 `--dual-road` 默认仍关闭；包装器只在补录调用时自动追加该参数，`--check` 不注入。
-- 文件名、白名单、集成侧优先级、前端播放**都不用改**。
+- 脚本层 `--dual-road` 默认关闭；只有包装器在补录时自动追加，`--check` 不注入。
 - 双路任一步自检不过会自动回退单路 A，并在日志里写明原因。
-- B 路修复已在 11:28 / 11:42 / 13:41 / 15:05 / 16:07 / 17:37 / 17:53 等多个云段实测 0% 绿。
+- 参数集取自同型号设备的一次 App 导出，**固件升级 / 换分辨率档后需重新提取**。
 
-**历史片重刷**：启用前产出的 `_cloud.mp4` 仍是单路 A，不会自动变双路。用
-`--at 112901,112910,... --dual-road --limit 0` 重新取流到**独立目录**，验收通过后覆盖
-同名文件，并同步 `clean_clips.json` 里的 `size` / `md5` / `frames`。
-`start_ms` 由文件名推导，重刷前后不变，开门记录不会错配。
-**只覆盖文件、不改白名单**会导致集成侧校验失败。
+### 6.7 v2.0.3：仅本地 SD 取流 + 5 次/10 分钟重试（当前默认）
 
-- 已知边界：参数集取自同型号设备的一次 App 导出，固件升级/换分辨率档后需重新提取；
-  长期限流与云存储保留期未验证。
-
-**v1.3.1：全量双路，不再产单路片。** `tools/run_ezviz_pull.sh` 增加
-`SD_PULL_ENABLED=0`，SD 自动化（含徘徊触发与 30 分钟兜底）的全部调用改道
-`run_ezviz_cloud_pull.sh --dual-road`，云脚本的进程锁 + 300s 节流负责去重；
-`automations.yaml` / `configuration.yaml` 不用改、HA 不用重启。
-原因：SD 链路持续产单路 `_sd.mp4`，会让「徘徊录像」里一路/两路混杂且最新一条总是一路；
-而集成把白名单截成最近 30 条来认领，单路片会把早段双路片挤出认领池。
-
-### 6.7 v1.4.0：SD 卡优先、云端兜底（当前默认）
-
-v1.3.1 把所有触发改道云端，代价是**每次补录都吃云存储配额**、画质只有拼合后的
-720 宽。v1.4.0 把主链路换回锁自己的 SD 卡，云只当兜底：
+v2.0.3 彻底去掉云端兜底，失败靠**本地重试**解决（详见 §6.3 的闸表）：
 
 ```
-开门 / 徘徊 / 30 分钟兜底
+自动化（每 10 分钟 + 门外开门 + 徘徊，延迟 180s）
         |
         v
-run_ezviz_pull.sh（SD_FIRST=1）
+run_ezviz_pull.sh --bg --limit 3 --event-priority
+                 --min-interval 1800 --retry-wait 600 --max-attempts 5
         |
-        +--> ezviz_sd_pull.py  --dual-road --dual-width 720
-        |      成功（rc=0）  -> 结束，不出云片
-        |      rc=1/2/5/6    -> 落到下面
         v
-    run_ezviz_cloud_pull.sh  --dual-road     （云端兜底，同样双路 + 声音）
+ezviz_sd_pull.py  --dual-road --dual-width 720
+        |
+        +-- 无待补段            -> rc=6，不建会话、不请求回放地址（不唤醒门锁）
+        +-- 本轮成功            -> 成功段写白名单，pop 掉它的失败计数
+        +-- 本轮失败            -> 该段 count+1，写 .pull_state.json；立即 break
+        |     count < 5        -> 日志「第 N 次失败（共 5 次），600s 后再拉取该段」
+        |     count == 5       -> 写 .pull_dead.json + ezviz_pull_giveup.log，此后不再拉
+        +-- 未到 min-interval  -> rc=5（到期重试不受此限制）
 ```
 
-**rc 语义**（包装器据此决定要不要兜底）：
+**rc 语义**（v2.0.3 起全部不兜底）：
 
-| rc | 含义 | 是否兜底 |
-|---|---|---|
-| 0 | 有产出，或该事件已有片 | 否 |
-| 1 | 部分段失败 | 是 |
-| 2 | 设备回放通道不可用（404 / 512×288 提示图） | 是 |
-| 5 | SD 侧 10 分钟节流跳过 | 是 |
-| 6 | 本轮没有可补的段（`EXIT_NO_CLIP`） | 是 |
-| 3 / 4 | 进程锁被占 / 环境不可用（python、目录） | 否 |
+| rc | 含义 |
+|---|---|
+| 0 | 有产出，或该事件已有片 |
+| 1 | 有段本轮失败，或已达 5 次放弃 |
+| 2 | 没建起取流会话（凭据 / 凭据解析失败） |
+| 3 | 另一个进程正在跑（进程锁被占） |
+| 4 | 环境不可用（python / 目录） |
+| 5 | 未到最小取流间隔被节流 |
+| 6 | 本轮没有可补的段（`EXIT_NO_CLIP`） |
 
-**声音（v1.4.0 修复）**：早期脚本 `-map 0:v:0` + `-an` 把音轨主动丢了，所以 11-13
-之前每张 `_sd.mp4` 都没声音。实测 SD 回放流本身带 **AAC 16kHz mono**（flv / rtmp /
-hls 三种协议都能拉到），现在保留并重新 mux；音轨比视频短时用 `-af apad -shortest`
-补齐（只加 `-shortest` 会截掉视频尾部帧——实测 144 帧被截成 115 帧）。
+**声音**：早期脚本 `-map 0:v:0` + `-an` 把音轨主动丢了，所以 11-13 之前每张 `_sd.mp4` 都没声音。
+实测 SD 回放流本身带 **AAC 16kHz mono**（flv / rtmp / hls 三种协议都能拉到），v1.4.0 起保留并重新 mux；
+音轨比视频短时用 `-af apad -shortest` 补齐（只加 `-shortest` 会截掉视频尾部帧——实测 144 帧被截成 115 帧）。
 
-**双路（SD 侧也支持）**：SD 回放与云回放同源，同样只带上摄 SPS，下摄帧必须换
-`B_ROAD_PARAMS_HEX` 才能解码。SD 脚本直接复用云脚本里的那份参数集（同目录 import），
-换不到就自动降级单路 A，不会出绿片。
+**事件锚点**：只认门锁真实开门事件，且**排除室内开门与关门**——
+`OUTSIDE_OPEN_TYPES = {0,1,2,3,4,6,7}`；`open_type=5`（`event_type: open_inside`，室内开门）
+与 `open_type=9`（`event_type: open_close`）门外没有画面，不取流（自动化条件与脚本过滤两头都挡）。
 
-**去重**：两条链路都实现 `find_other_clip(±15 秒)`，同一开门瞬间不会同时留下
-`_sd.mp4` 与 `_cloud.mp4`。实测 SD 段与云段起始只差 1–3 秒（例：SD 20:55:39 /
-云 20:55:38）。
+**自动化时序**（v2.0.3 只剩一条自动化 `门锁录像补录（仅本地 SD 卡，10 分钟重试）`）：
 
-**自动化时序**：主自动化 `门锁录像补录（SD 优先 + 云端兜底）` 开门/徘徊后 **180 秒**
-触发（等设备把这段封口）；`门锁云录像补录（慢兜底）` 固定延迟 **600 秒**再跑，
-避免与 SD 抢同一事件。两条都不需要重启 HA，`automation.reload` 即可生效。
+- 触发：`time_pattern minutes: /10` + `event.<锁>_door_open_event`（排除 `open_inside` / `open_close`）
+  + `sensor.<锁>_loiter_alerts_today` 计数增加；后两者先 `delay 180s` 再调 `shell_command.ezviz_sd_pull`。
+- `mode: queued`、`max: 2`；`automation.reload` 即可生效，不用重启 HA。
+- 定时轮每 10 分钟一次，是重试节奏的节拍器（间隔 600 秒 = 10 分钟）。
 
-一键切换（改包装器顶部开关，不动 YAML）：
+**一键开关**（改包装器顶部变量，不动 YAML）：
 
 ```sh
-SD_FIRST=0         # 全量走云端（等价 v1.3.1）
-CLOUD_FALLBACK=0   # 只走 SD，失败就失败，不兜底
-SD_DUAL=0          # SD 侧只出 A 路（排查用）
+SD_DUAL=0    # SD 侧只出 A 路（排查用）
 ```
+
+（`SD_FIRST` / `CLOUD_FALLBACK` / `SD_PULL_ENABLED` / `DUAL_ROAD` 等变量在 v2.0.3 已废弃。）
 
 ---
 
@@ -445,6 +444,20 @@ SD_DUAL=0          # SD 侧只出 A 路（排查用）
   `import` 云脚本里的下摄参数集，少了它双路会自动降级成单路 A（画面正常、只是没有下半屏）。
   另外把 `automations.yaml` 里 `门锁云录像补录` 的延迟改成 600 秒，否则它会和 SD 链路抢同一事件。
   `automation.reload` 即可生效，不用重启 HA。
+- **升级到 v2.0.3（仅本地 SD 取流，去云端兜底）**：
+  - `tools/` 里只需复制 **两个文件** 到 `/config/scripts/`：`run_ezviz_pull.sh` 与 `ezviz_sd_pull.py`
+    （v2.0.3 起 `ezviz_sd_pull.py` 已内置下摄参数集，不再 `import ezviz_cloud_pull`，少它也不会降级成单路）。
+  - `configuration.yaml` 的 `shell_command` 改成
+    `--bg --limit 3 --event-priority --min-interval 1800 --retry-wait 600 --max-attempts 5`，
+    并删掉 `ezviz_cloud_pull` / `ezviz_cloud_pull_check` 两个子项；改完**必须重载 `shell_command` service**
+    （不然 HA 仍按旧参数启动）。
+  - `automations.yaml` 删掉 `门锁云录像补录（慢兜底）`（id `1794500000002`）；主自动化改成
+    `门锁录像补录（仅本地 SD 卡，10 分钟重试）`：`time_pattern minutes: /10`，开门触发条件加
+    `event_type not in ['open_inside','open_close']`。`automation.reload` 即可生效。
+  - 已按此在 HAOS 实测：`check_config` valid、自动化列表只剩一条门锁补录、无待补时 `rc=6` 直接退出。
+- **升级到 v2.0.3 之后的停用/回退**：停用自动化即可（见下方「停用补录」）；想回退到 v1.4.0 的云端兜底，
+  需要同时恢复旧的 `run_ezviz_pull.sh`、`configuration.yaml`（含 `ezviz_cloud_pull`）与
+  `automations.yaml`（含 `1794500000002`），仓库旧提交与 `Z:/论文学习/_backup_ezviz_20261231/` 有备份。
 - **升级到 v1.5~v1.8（事件源增强 + 降调用量）**：
   - **v1.6.0**：`keylock/open/list` 云端断供时，用 `alarm/list` 的 `17011/10013` 告警兜底补开门；
     室内开门（`open_type=5`）进表但不配图/视频；开门与录像认领窗口 20 秒。
@@ -499,7 +512,7 @@ SD_DUAL=0          # SD 侧只出 A 路（排查用）
     悬停可看「最后一帧 N 秒前 · 间隔 55 秒 · 累计 N 帧」。**升级后需重新执行第 5 节第 1 步的 `cp`**
     才会拿到新面板。
   - 不新增第三方依赖、不改 `configuration.yaml`、不产生额外云调用。
-- **停用补录**：在「设置 → 自动化」停用 `门锁录像补录（SD 优先 + 云端兜底）` 与 `门锁云录像补录（慢兜底）`，或删掉 `configuration.yaml` 里的 `shell_command` 块再重启。已经拉好的 mp4 不受影响。
+- **停用补录**：在「设置 → 自动化」停用 `门锁录像补录（仅本地 SD 卡，10 分钟重试）` 这一条即可（v2.0.3 只有一条），或删掉 `configuration.yaml` 里的 `shell_command` 块再重启。已经拉好的 mp4 不受影响。
 - **卸载集成**：HACS 里移除 → 重启 HA。已生成的抓拍图 / 录像仍在 `/media/tpcamera/door-lock/`，按需自行清理。
 - **回滚配置**：改动前先备份 `configuration.yaml` / `automations.yaml`；脚本本身只写媒体文件与 `clean_clips.json`，不改 HA 配置、不重启 HA。
 
@@ -510,7 +523,8 @@ SD_DUAL=0          # SD 侧只出 A 路（排查用）
 1. HACS 只复制 `custom_components/`，**前端 JS 需一次手动复制**（第 5 节）；没有采用「集成自动注册静态路径」这种未在真机验证过的方案。
 2. 录像默认落 `/media/tpcamera/door-lock/`（沿用原系统目录名），可用 `EZVIZ_DEST` 改。
 3. SD 回放依赖设备在线 + 云通道可用；偶发 `404` / `20008 设备响应超时`，靠低频 + 降权重试兜底。
-4. 转码单段约 60~90 秒占用 CPU；30 分钟一次对 HA 整体负载的影响**未量化**（推测较小，但未实测）。
+4. 转码单段约 60~90 秒占用 CPU；每 30 分钟一次对 HA 整体负载的影响**未量化**（推测较小，但未实测）。
+   实际调度是每 10 分钟 tick 一次，但受 `--min-interval 1800` 限制，没有待补时根本不会进入取流。
 5. 集成使用 HA 内部存储 `.storage/core.config_entries` 作为脚本凭据来源，若未来 HA 改变该文件结构，请改用 `EZVIZ_APP_KEY` 等环境变量。
 6. 徘徊事件没有独立 `event` 实体，自动化靠「计数增加」近似触发，一轮内多条徘徊只触发一次。
 7. 质量清单覆盖情况：已具备 `ConfigFlow` + `OptionsFlow`、`ConfigEntry.runtime_data`、

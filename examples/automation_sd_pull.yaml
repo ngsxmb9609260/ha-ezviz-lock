@@ -1,25 +1,38 @@
-# 门锁录像补录 —— 两条自动化（v1.4.0 默认形态：SD 优先、云端兜底）
+# 门锁录像补录 —— 一条自动化（v2.0.3 默认形态：仅本地 SD 卡，10 分钟重试）
 #
-# 触发 -> run_ezviz_pull.sh -> 先 SD 直取（带声音 / 上下双路）
-#                          -> rc=1/2/5/6 时自动改走云端（同样双路 + 声音）
-# 两条链路按 ±15 秒去重，同一开门瞬间只会留一份片。
+# 触发（每 10 分钟定时 + 门外开门 + 徘徊） -> shell_command.ezviz_sd_pull
+#   -> run_ezviz_pull.sh --bg --limit 3 --event-priority --min-interval 1800 --retry-wait 600 --max-attempts 5
+#   -> ezviz_sd_pull.py（仅从门锁 SD 卡本地回放取流，带声音 / 上下双路）
 #
-# configuration.yaml 需要：
+# 失败语义（v2.0.3）：
+#   同一段失败后隔 10 分钟（600s）再试；累计 5 次全部失败 -> 写 .pull_dead.json
+#   与 /config/logs/ezviz_pull_giveup.log，之后不再拉取该段。
+#   室内开门（open_type=5 / event_type open_inside）与关门（open_close）无门外画面，
+#   这里和脚本里都做了过滤，不触发取流。
+#   没有云端兜底：rc=1/2/5/6 只记日志，不切云。
+#
+# configuration.yaml 需要（路径按实际脚本位置改，/config/scripts 或 tools/ 均可）：
 # shell_command:
-#   ezviz_sd_pull: "/bin/sh /config/scripts/run_ezviz_pull.sh --bg --limit 1 --event-priority"
-#   ezviz_sd_pull_check: "/bin/sh /config/scripts/run_ezviz_pull.sh --check"
-#   ezviz_cloud_pull: "/bin/sh /config/scripts/run_ezviz_cloud_pull.sh --bg --limit 1 --event-priority"
+#   ezviz_sd_pull: >-
+#     /bin/sh /config/scripts/run_ezviz_pull.sh
+#     --bg --limit 3 --event-priority --min-interval 1800 --retry-wait 600 --max-attempts 5
+#   ezviz_sd_pull_check: >-
+#     /bin/sh /config/scripts/run_ezviz_pull.sh
+#     --check --log-file /config/logs/ezviz_check.log
 #
-# 两条自动化都需要：把 event.y3000fvx_plus_yourserial_door_open_event 和
+# 需要把 event.y3000fvx_plus_yourserial_door_open_event 和
 # sensor.your_ezviz_lock_loiter_alerts_today 换成你实际的实体 ID。
 
-# ① 主链路：SD 直取（180 秒等设备封口），失败由包装器内部改走云端
 - id: '1794500000001'
-  alias: 门锁录像补录（SD 优先 + 云端兜底）
-  description: 开门/徘徊后等 180 秒让设备封口，再从锁的 SD 卡直接取（带 AAC 声音、上下双路）；SD 取不到时包装器内部自动改走云端。另每 30 分钟兜底一次
+  alias: 门锁录像补录（仅本地 SD 卡，10 分钟重试）
+  description: >-
+    仅从门锁 SD 卡本地取流，无云端兜底。触发：每 10 分钟定时 + 门外开门（排除室内开门/关门）
+    + 徘徊告警。同一段失败后隔 600 秒再试（最多 5 次，满 5 次写 .pull_dead.json 与
+    ezviz_pull_giveup.log 后不再拉）；成功补一段后隔 180 秒再补下一段；最小取流间隔 1800 秒
+    （到期重试不受其限制）。
   triggers:
   - trigger: time_pattern
-    minutes: /30
+    minutes: /10
     id: scan
   - trigger: state
     entity_id: event.y3000fvx_plus_yourserial_door_open_event
@@ -39,7 +52,7 @@
       {% set tid = trigger.id | default('scan') %}
       {{ tid == 'scan'
          or (tid == 'door_event' and trigger.to_state is defined
-             and trigger.to_state.attributes.get('event_type') != 'open_close')
+             and trigger.to_state.attributes.get('event_type') not in ['open_inside', 'open_close'])
          or (tid == 'loiter_event' and trigger.from_state is defined and trigger.to_state is defined
              and (trigger.to_state.state | int(0)) > (trigger.from_state.state | int(0))) }}
   actions:
@@ -50,36 +63,6 @@
     - delay:
         seconds: 180
   - action: shell_command.ezviz_sd_pull
-    data: {}
-  mode: queued
-  max: 2
-
-# ② 慢兜底：10 分钟后再独立跑一次云端
-#    延迟必须明显大于 ① 的 180 秒，否则会和 SD 链路抢同一事件。
-- id: '1794500000002'
-  alias: 门锁云录像补录（慢兜底）
-  description: recType=1 / type=3 云存储回放。主链路已是 SD（包装器内部含云端兜底），本自动化只做 10 分钟后的慢兜底
-  triggers:
-  - trigger: time_pattern
-    minutes: /30
-    id: scan
-  - trigger: state
-    entity_id: event.y3000fvx_plus_yourserial_door_open_event
-    not_to:
-    - unknown
-    - unavailable
-    id: door_event
-  conditions:
-  - condition: template
-    value_template: >-
-      {% set tid = trigger.id | default('scan') %}
-      {{ tid == 'scan'
-         or (tid == 'door_event' and trigger.to_state is defined
-             and trigger.to_state.attributes.get('event_type') != 'open_close') }}
-  actions:
-  - delay:
-      seconds: 600
-  - action: shell_command.ezviz_cloud_pull
     data: {}
   mode: queued
   max: 2
