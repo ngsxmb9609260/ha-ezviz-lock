@@ -108,7 +108,17 @@ EZVIZ_STATE_GLOB / EZVIZ_WORK_DIR
 不写 .storage、不重启 HA；目标 mp4 已存在即跳过。
 
 退出码：0 全部成功 / 1 有单段失败 / 2 回放通道不可用整批中止 /
-        3 已有实例在跑（文件锁占用）/ 4 环境自检不通过。
+        3 已有实例在跑（文件锁占用）/ 4 环境自检不通过 / 5 节流跳过 /
+        6 没有可补的段 / 7 既有产出又有段失败。
+
+SD 段预筛（v2.0.5，方案 A）
+--------------------------
+取流前先用 App 账号通道 ``/v3/streaming/records`` **只读**查询当天 SD 段清单
+（不唤醒门锁、不取流），窗口与所有段都不重叠的锚点直接判「该时刻没有录像」，
+写入 ``.pull_dead.json`` 并跳过 —— 不再为不存在的录像把门锁唤醒一次。
+查询失败的那天 fail-open 回退直接取流；距事件不足 ``--prefilter-grace``（默认
+600s）的段不预筛（段清单可能还没封口）。``--no-prefilter`` 可整体关闭。
+开放平台 ``video/by/time`` 对个人版返回 10026，不能用于预筛，故改走 App 通道。
 """
 
 from __future__ import annotations
@@ -144,7 +154,7 @@ except Exception:  # pragma: no cover - 单脚本部署
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ezviz_vtm import AppSession as _VtmSession, VmtBusy as _VmtBusy
 
-VERSION = "2026-12-31-dedupe-slack90"
+VERSION = "2026-12-31-prefilter-sd"
 
 DEFAULT_REGION_HOST = "https://open.ys7.com"
 REQUEST_TIMEOUT = 20
@@ -920,6 +930,14 @@ def _main() -> int:
     ap.add_argument("--event-window", type=int, default=90, help="开门时刻匹配窗口（秒）")
     ap.add_argument("--event-merge", type=int, default=20,
                     help="相邻锚点合并阈值（秒，默认 20）：同一瞬间的开门与徘徊只取一次流")
+    ap.add_argument("--prefilter", dest="prefilter", action="store_true", default=True,
+                    help="取流前用 App 通道 SD 段清单（只读，不唤醒门锁）预筛：该时刻没有录像段就不取流（默认开启）")
+    ap.add_argument("--no-prefilter", dest="prefilter", action="store_false",
+                    help="关闭 SD 段预筛（回退旧行为：有待补段就直接取流）")
+    ap.add_argument("--prefilter-tol", type=int, default=5,
+                    help="预筛命中判定容差秒数（默认 5）：锚点与段区间两端各放宽这么多秒仍算有录像")
+    ap.add_argument("--prefilter-grace", type=int, default=600,
+                    help="距事件不足这么多秒的段不做预筛（默认 600）：录像段可能还没封口同步，宁可多试一次")
     ap.add_argument("--lead", type=int, default=3,
                     help="回放窗口在事件时刻之前取几秒（默认 3）")
     ap.add_argument("--tail", type=int, default=9,
@@ -1196,6 +1214,108 @@ def find_other_clip(root: Path, start: datetime, suffix: str,
     return None
 
 
+def parse_record_spans(records: list[dict]) -> list[tuple[int, int]]:
+    """把 App 通道 ``streaming/records`` 返回的 ``records[]`` 解析成毫秒区间列表。
+
+    每项 ``begin`` / ``end`` 是设备本地时间字符串 "2026-12-31T11:29:39"。
+    解析失败的单条忽略（不因脏数据整批失败）。
+    """
+    spans: list[tuple[int, int]] = []
+    for it in records or []:
+        if not isinstance(it, dict):
+            continue
+        try:
+            b = datetime.strptime(str(it.get("begin") or "")[:19], "%Y-%m-%dT%H:%M:%S")
+            e = datetime.strptime(str(it.get("end") or "")[:19], "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            continue
+        if e < b:
+            b, e = e, b
+        spans.append((int(b.timestamp() * 1000), int(e.timestamp() * 1000)))
+    spans.sort()
+    return spans
+
+
+def has_sd_segment(spans: list[tuple[int, int]], start_ms: int, end_ms: int,
+                   tol_ms: int = 5000) -> bool:
+    """[start_ms, end_ms] 与任一 SD 段区间有重叠（两端各放宽 tol_ms）即算有录像。"""
+    lo = min(start_ms, end_ms) - tol_ms
+    hi = max(start_ms, end_ms) + tol_ms
+    return any(s <= hi and e >= lo for s, e in spans)
+
+
+def prefilter_by_sd_records(session, serial: str, targets: list[dict], *,
+                            tol_s: int = 5, grace_s: int = 600,
+                            now_s: float | None = None) -> tuple[list[dict], list[dict], dict]:
+    """方案 A：取流前用 App 通道只读段清单预筛，SD 卡上没有录像的直接不取流。
+
+    门锁被唤醒的唯一原因是 ``pull_playback``（回放请求）。历史失败里 95% 是
+    ``result=5402``（该时刻没有可用回放），也就是"SD 卡上根本没有这段录像"，却
+    每次都把门锁唤醒一次、白烧一次电池。``/v3/streaming/records`` 只查云端段
+    清单，不向设备发起任何请求、不唤醒门锁，因此先用它判断"这段时间有没有录像"。
+
+    规则：
+      * 距事件时刻不足 ``grace_s``（默认 10 分钟）的段**不预筛**——录像段清单可能
+        还没封口/同步，宁可多试一次也不误杀新片；
+      * 某天段清单查询失败 → 当天所有段**全部保留**（fail-open，回退旧行为）；
+      * 仅当某天清单查询成功且窗口与所有段都不重叠时，才判为「无 SD 录像」并丢弃。
+
+    返回 ``(保留列表, 丢弃列表, 统计)``；丢弃项在 ``targets`` 字典上补 ``prefilter_reason``。
+    """
+    now = time.time() if now_s is None else now_s
+    tol_ms = max(0, int(tol_s)) * 1000
+    days: dict[str, dict] = {}
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    skipped_recent = 0
+
+    for t in targets:
+        moment = int(t["moment"])
+        if now - moment / 1000.0 < max(0, int(grace_s)):
+            skipped_recent += 1
+            kept.append(t)
+            continue
+        start_ms = int(t["start"].timestamp() * 1000)
+        end_ms = int(t["end"].timestamp() * 1000)
+        need_days = {t["start"].strftime("%Y-%m-%d"), t["end"].strftime("%Y-%m-%d"),
+                     datetime.fromtimestamp(moment / 1000).strftime("%Y-%m-%d")}
+        spans: list[tuple[int, int]] = []
+        ok_all = True
+        err_text = ""
+        for day in sorted(need_days):
+            info = days.get(day)
+            if info is None:
+                try:
+                    recs = session.sd_records(serial, day)
+                    info = {"spans": parse_record_spans(recs), "err": "", "n": len(recs)}
+                except Exception as err:  # noqa: BLE001 - 预筛失败不能拖垮取流
+                    info = {"spans": [], "err": str(err)[:120], "n": -1}
+                days[day] = info
+            if info["err"]:
+                ok_all = False
+                err_text = info["err"]
+                break
+            spans.extend(info["spans"])
+        if not ok_all:
+            t["prefilter_err"] = err_text
+            kept.append(t)
+            continue
+        if has_sd_segment(spans, start_ms, end_ms, tol_ms):
+            kept.append(t)
+        else:
+            t["prefilter_reason"] = "SD 卡段清单无覆盖该时刻的录像段"
+            dropped.append(t)
+
+    stats = {
+        "days": len(days),
+        "day_errors": sum(1 for v in days.values() if v["err"]),
+        "skipped_recent": skipped_recent,
+        "kept": len(kept),
+        "dropped": len(dropped),
+    }
+    return kept, dropped, stats
+
+
 def _fail_key(seg: dict) -> str:
     """失败/放弃记录的键：<日期>/<HHMMSS>（不含 _sd 后缀，与目标 stem 一致）。"""
     return f"{seg['date_dir'].name}/{seg['stem']}"
@@ -1358,6 +1478,22 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
             k = _fail_key(t)
             log(f"  待补 {at:%Y-%m-%d %H:%M:%S}  窗口 "
                 f"{t['start']:%H:%M:%S}~{t['end']:%H:%M:%S}  已失败 {_fail_count(failures.get(k))} 次")
+        # --dry-run 也顺带做一次「只读」SD 段预筛预览：只查段清单，不取流、不唤醒门锁，
+        # 方便验证预筛判定（--no-prefilter 可跳过）。
+        if bool(getattr(args, "prefilter", True)) and not args.at and pending:
+            try:
+                preview = _VtmSession(json.loads(Path(os.environ.get(
+                    "EZVIZ_APP_CONFIG", str(HA_CONFIG_DIR / "ezviz_lock_app.json"))
+                ).read_text(encoding="utf-8")))
+                _kept, _dropped, _st = prefilter_by_sd_records(
+                    preview, cred["device_serial"], pending,
+                    tol_s=int(getattr(args, "prefilter_tol", 5) or 5),
+                    grace_s=int(getattr(args, "prefilter_grace", 600) or 600))
+                log(f"  [dry-run] SD 段预筛预览：查询 {_st['days']} 天（失败 {_st['day_errors']} 天），"
+                    f"可补 {_st['kept']} 段 / 预计跳过 {_st['dropped']} 段"
+                    f"（{_st['skipped_recent']} 段距事件不足 {getattr(args, 'prefilter_grace', 600)}s 不预筛）")
+            except Exception as err:  # noqa: BLE001 - 预览失败不影响 dry-run 结果
+                log(f"  [dry-run] SD 段预筛预览失败（不影响结果）：{err}")
         return 0
 
     now_s = time.time()
@@ -1405,6 +1541,53 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
         pull_status.note(result="noop")
         return EXIT_NO_CLIP
 
+    # 惰性建会话辅助：不触发任何设备请求，只有取流 / 段清单查询才会用到 session。
+    def _make_session():
+        app_cfg_path = Path(os.environ.get(
+            "EZVIZ_APP_CONFIG", str(HA_CONFIG_DIR / "ezviz_lock_app.json")))
+        try:
+            app_cfg = json.loads(app_cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            raise SystemExit(f"读取 App 配置失败（{app_cfg_path}）：{err}")
+        return _VtmSession(app_cfg)
+
+    session = None
+
+    # 方案 A 预筛：取流前先用 App 通道的 SD 段清单（只读，不唤醒门锁）判断有没有录像，
+    # 没有的直接跳过，避免每次都为「不存在的录像」把门锁唤醒一次（5402 占历史失败 95%）。
+    # --at 手动补指定段、--no-prefilter 时不做预筛。
+    pf_on = bool(getattr(args, "prefilter", True))
+    pf_tol = int(getattr(args, "prefilter_tol", 5) or 5)
+    pf_grace = int(getattr(args, "prefilter_grace", 600) or 600)
+    if pf_on and not args.at:
+        session = _make_session()
+        kept, dropped, pstats = prefilter_by_sd_records(
+            session, cred["device_serial"], segs, tol_s=pf_tol, grace_s=pf_grace)
+        log(f"  SD 段预筛：查询 {pstats['days']} 天段清单（失败 {pstats['day_errors']} 天，"
+            f"失败当天回退为直接取流），保留 {pstats['kept']} 段 / 跳过 {pstats['dropped']} 段"
+            f"（{pstats['skipped_recent']} 段距事件不足 {pf_grace}s 不预筛）")
+        if dropped:
+            wrote = False
+            for t in dropped:
+                k = _fail_key(t)
+                if k not in dead:
+                    at = datetime.fromtimestamp(t["moment"] / 1000)
+                    dead[k] = {"attempts": 0, "failed_at": time.time(),
+                               "reason": "SD 段预筛：App 段清单显示该时刻没有录像段，未取流（不唤醒门锁）"}
+                    wrote = True
+                    log(f"  跳过 {at:%m-%d %H:%M:%S}（{t['start']:%H:%M:%S}~{t['end']:%H:%M:%S}）："
+                        f"SD 卡上无覆盖该时刻的录像段，不取流")
+            if wrote:
+                try:
+                    atomic_write(dead_path, json.dumps(dead, ensure_ascii=False, indent=1))
+                except OSError as err:
+                    log(f"  放弃清单写入跳过：{err}")
+        segs = kept
+        if not segs:
+            log("没有可补录像（SD 段预筛后无可取段），结束（退出码 %d）" % EXIT_NO_CLIP)
+            pull_status.note(result="noop")
+            return EXIT_NO_CLIP
+
     # 节流：距上次取流不足 --min-interval（默认 1800s）整轮跳过；
     # 例外：有「到期重试」的段（上次失败已隔满 retry-wait）时，允许按 10 分钟节奏重试。
     due_retry = any(_fail_count(failures.get(_fail_key(t))) > 0 for t in segs)
@@ -1425,13 +1608,8 @@ def _run(args, cred: dict, ffmpeg: str, root: Path, state_glob: str) -> int:
                 return 5
 
     # 惰性建会话：确实要取流了才登录 App 通道 / 连中转（没事可做不碰门锁）
-    app_cfg_path = Path(os.environ.get(
-        "EZVIZ_APP_CONFIG", str(HA_CONFIG_DIR / "ezviz_lock_app.json")))
-    try:
-        app_cfg = json.loads(app_cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as err:
-        raise SystemExit(f"读取 App 配置失败（{app_cfg_path}）：{err}")
-    session = _VtmSession(app_cfg)
+    if session is None:
+        session = _make_session()
     try:
         endpoint = session.endpoint(cred["device_serial"])
         log(f"取流通道：{endpoint.host}:{endpoint.port}（App 中转，不走开放平台）")

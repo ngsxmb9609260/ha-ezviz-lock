@@ -262,6 +262,56 @@ class AppSession:
             )
         raise VtmError(f"账号下找不到设备 {serial}")
 
+    def sd_records(self, serial: str, day: str, *, timeout: float = 25.0) -> list[dict]:
+        """只读查询某一天的 SD 卡录像段清单（不唤醒门锁、不取流）。
+
+        走 App 账号通道 ``/v3/streaming/records``：实测 2026-12-31 该接口能正常返回
+        ``records[]``（每项 ``begin`` / ``end`` 为设备本地时间 "YYYY-MM-DDTHH:MM:SS"，
+        ``type=ALARM``、``channelType=D``）。开放平台 ``video/by/time`` 对个人版直接
+        回 ``10026``，不能用；这个接口只读清单，不向设备发起任何回放请求。
+
+        ``day`` 为 "YYYY-MM-DD"。返回原始 dict 列表（已排序），失败抛 VtmError。
+        """
+        import urllib.error
+        import urllib.request
+
+        params = {
+            "deviceSerial": serial,
+            "channelNo": "1",
+            "channelSerial": "",
+            "startTime": f"{day} 00:00:00",
+            "stopTime": f"{day} 23:59:59",
+            "size": "50",
+        }
+        url = f"{self._host}/v3/streaming/records?{urlencode(params)}"
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        data: dict = {}
+        for attempt in (1, 2):
+            if not self._sid:
+                self._login()
+            req = urllib.request.Request(url, headers=self._headers())
+            try:
+                with op.open(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode())
+            except urllib.error.HTTPError as err:
+                raise VtmError(f"SD 段清单被拒 HTTP {err.code}") from err
+            except Exception as err:  # noqa: BLE001
+                raise VtmError(f"SD 段清单查询失败：{err}") from err
+            meta = data.get("meta") or {}
+            if str(meta.get("code")) == "200":
+                break
+            # 会话过期：重新登录后再试一次
+            if attempt == 1:
+                self._sid = ""
+                continue
+            raise VtmError(f"SD 段清单 meta={meta}")
+        recs = data.get("records")
+        if recs is None and isinstance(data.get("data"), dict):
+            recs = data["data"].get("records")
+        out = [x for x in (recs or []) if isinstance(x, dict)]
+        out.sort(key=lambda x: str(x.get("begin") or ""))
+        return out
+
     def _load_tokens(self) -> list[str]:
         url = f"https://auth.ys7.com/vtdutoken2?ssid={self._sid}&sign={self._sign}"
         data = self._get_json(url)
