@@ -11,7 +11,9 @@
         返回 ``multiPower`` 字符串，内含 Type 0=主电源 / 1=蓄电池 的 Remaining 百分比
 - 成员  ``POST /api/lapp/keylock/user/list``
         返回每个成员的人脸 / 掌静脉 / 指纹 / 密码 / 门卡数量，可用于变更比对
-- 在线与信号  ``POST /api/lapp/device/info`` 的 ``status`` / ``signal``
+- 在线与信号  ``POST /api/lapp/device/status/get`` 的 ``signal``（0-100 百分比，
+  个人版不受 10026 限制）/ ``battryStatus``；``POST /api/lapp/device/info``
+  的 ``status`` / ``signal`` / ``ssid`` / ``localAddress`` 作为补充
 """
 
 from __future__ import annotations
@@ -271,30 +273,55 @@ class HealthMonitor:
 
     # ---------------------------------------------------------------- 设备信息
     async def _async_refresh_device(self) -> None:
+        """信号强度主源为 status/get，device/info 降级为 SSID / 本地 IP 补充。
+
+        个人版 AppKey 下 device/info 返回 10026（设备数量超出个人版限制），
+        而 /api/lapp/device/status/get 实测可用并返回 signal=88、battryStatus=62。
+        两者分别 try，任何一路失败都不影响另一路，也不武断判「门锁离线」。
+        """
+        status: dict[str, Any] | None = None
+        try:
+            status = await self._client.async_get_device_status()
+        except (EzvizApiError, TimeoutError) as err:
+            _LOGGER.debug("健康度：设备状态获取失败 %s", err)
+        except Exception as err:  # noqa: BLE001 - 探测层绝不外抛
+            _LOGGER.debug("健康度：设备状态异常 %s", err)
+
+        info: dict[str, Any] | None = None
         try:
             info = await self._client.async_get_device_info()
         except (EzvizApiError, TimeoutError) as err:
-            # 云端不可达时不要武断判「门锁离线」：保持上一次的 online，只记错误
-            self.data.last_error = f"设备信息获取失败：{err}"
             _LOGGER.debug("健康度：设备信息获取失败 %s", err)
-            return
         except Exception as err:  # noqa: BLE001 - 探测层绝不外抛
-            self.data.last_error = f"设备信息异常：{err}"
             _LOGGER.debug("健康度：设备信息异常 %s", err)
-            return
 
-        self.data.last_error = None
-        self.data.online = str(info.get("status")) == "1"
-        self.data.signal_pct = _signal_pct(info.get("signal"))
-        self.data.net_type = info.get("netType")
-        self.data.ssid = info.get("ssid")
-        old_addr = self.data.local_address
-        new_addr = info.get("localAddress")
-        if new_addr:
-            self.data.local_address = new_addr
-        if self.data.local_address != old_addr:
-            # 记住本地 IP：后续 device/info 失联时局域网被动探活仍能用它
-            await self._async_save()
+        if status is not None:
+            self.data.last_error = None
+            self.data.online = True
+            self.data.signal_pct = _signal_pct(status.get("signal"))
+            # battryStatus 仅作电量兜底：multiPower 主源有效时不覆盖
+            battry = _signal_pct(status.get("battryStatus"))
+            if battry is not None and self.data.battery_pct is None:
+                self.data.battery_pct = battry
+        elif info is not None:
+            # status/get 不可用时退回 device/info（老账号/企业版仍可拿到 signal）
+            self.data.last_error = None
+            self.data.online = str(info.get("status")) == "1"
+            self.data.signal_pct = _signal_pct(info.get("signal"))
+        else:
+            # 两路都失败时保持上一次的 online / signal_pct，只记错误供排查
+            self.data.last_error = "设备状态与设备信息均获取失败"
+
+        if info is not None:
+            self.data.net_type = info.get("netType")
+            self.data.ssid = info.get("ssid")
+            old_addr = self.data.local_address
+            new_addr = info.get("localAddress")
+            if new_addr:
+                self.data.local_address = new_addr
+            if self.data.local_address != old_addr:
+                # 记住本地 IP：后续 device/info 失联时局域网被动探活仍能用它
+                await self._async_save()
         await self._async_handle_online_notify()
 
     # ---------------------------------------------------------------- 本地 SD 取流健康

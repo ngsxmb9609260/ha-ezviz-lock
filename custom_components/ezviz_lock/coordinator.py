@@ -120,6 +120,7 @@ from .const import (
     COVER_POLL_INTERVAL_S,
     COVER_WAIT_S,
     SIGNED_URL_DAYS,
+    STARTUP_IO_TIMEOUT_S,
     STORAGE_KEY,
     STORAGE_VERSION,
     WWW_SUBDIR,
@@ -646,6 +647,30 @@ class EzvizLockCoordinator(DataUpdateCoordinator[LockData]):
         }
         # App 消息去重集也持久化：重启后不会把今日消息重新补一遍
         self._app_msg_seen = set(stored.get("app_msg_seen") or [])
+        # 媒体 URL 重签/回填依赖 /media 文件 IO；网络存储抖动时全量 is_file()
+        # 可能阻塞数分钟并触发 HA Bootstrap stage 2 超时，使集成 setup 被取消。
+        # 加硬超时隔离：超时只跳过本次重签，纯内存状态照常上线，后续轮询补齐。
+        try:
+            async with asyncio.timeout(STARTUP_IO_TIMEOUT_S):
+                await self._async_restore_media_urls()
+        except (TimeoutError, asyncio.TimeoutError):
+            _LOGGER.warning(
+                "启动期媒体 URL 恢复超过 %ss（/media 可能不可达），"
+                "先用本地缓存启动，后续轮询自动补齐",
+                STARTUP_IO_TIMEOUT_S,
+            )
+        # 健康度：恢复上次的成员名单基线，否则重启后第一次比对会把所有人报成「新增」
+        try:
+            await self.health.async_load()
+        except Exception:  # noqa: BLE001 - 基线读不出来最多是不报警，不影响主流程
+            _LOGGER.exception("读取门锁健康度基线失败")
+        _LOGGER.debug(
+            "恢复 %d 条历史事件、%d 条徘徊事件，去重索引 %d 条",
+            len(self._events), len(self._loiter), len(self._seen),
+        )
+
+    async def _async_restore_media_urls(self) -> None:
+        """启动期媒体文件迁移 / URL 重签 / 回填（由 STARTUP_IO_TIMEOUT_S 保护）。"""
         # 把 config/www 下的旧图片搬到额外存储，然后回填 URL
         await self._async_migrate_legacy_snapshots()
         # 统一重签：持久化下来的可能是旧的 /local 地址或早先的签名
@@ -657,15 +682,6 @@ class EzvizLockCoordinator(DataUpdateCoordinator[LockData]):
         # 徘徊的图片 / 录像也要重签，否则重启后全是 401
         await self._async_resign_loiter_urls()
         await self._async_prune_loiter()
-        # 健康度：恢复上次的成员名单基线，否则重启后第一次比对会把所有人报成「新增」
-        try:
-            await self.health.async_load()
-        except Exception:  # noqa: BLE001 - 基线读不出来最多是不报警，不影响主流程
-            _LOGGER.exception("读取门锁健康度基线失败")
-        _LOGGER.debug(
-            "恢复 %d 条历史事件、%d 条徘徊事件，去重索引 %d 条",
-            len(self._events), len(self._loiter), len(self._seen),
-        )
 
     @staticmethod
     def _normalize_event_uid(uid: str) -> str:

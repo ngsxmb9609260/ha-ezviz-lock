@@ -355,6 +355,19 @@ class EzvizApiClient:
         )
         return payload.get("data") or {}
 
+    async def async_get_device_status(self) -> dict[str, Any]:
+        """POST /api/lapp/device/status/get：设备状态（signal 信号百分比 / battryStatus 电量）。
+
+        个人版账号下 ``/api/lapp/device/info`` 会返回 10026（设备数量超出个人版限制），
+        但本接口实测仍可正常读取门锁的 WiFi 信号强度 ``signal``（0-100）与电量
+        ``battryStatus``，作为 ``signal_pct`` 的主数据源。
+        """
+        payload = await self._post(
+            "/api/lapp/device/status/get",
+            {"deviceSerial": self._device_serial},
+        )
+        return payload.get("data") or {}
+
     async def async_get_door_records_range(
         self, start_ms: int, end_ms: int, max_pages: int = 4
     ) -> list[DoorRecord]:

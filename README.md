@@ -463,6 +463,40 @@ pull_playback 收到 result
 - 离线单测：`test_run7.py` 覆盖 5402 首次/第 2 次/放弃后不再取流、5405 仍 5 次、旧无 `kind`
   记录、5402→网络错误混合六种情形，全部 PASS；test_run3/4/5/6 回归通过。
 
+### 6.10 v2.0.7：WiFi 信号强度恢复 + 启动期 IO 超时保护
+
+**现象**：门锁 WiFi 信号强度传感器变 `unknown`；HA 重启时整个集成一度全部 `unavailable`。
+
+两个独立原因：
+
+1. `health.py` 的 `signal_pct` 唯一来源是 `POST /api/lapp/device/info → signal`，个人版 AppKey
+   对该设备返回 `10026 设备数量超出个人版限制`，`data=null`，即使集成在线也拿不到信号值。
+2. `coordinator.async_load_state()` 在 bootstrap 阶段同步遍历 `/media/tpcamera/door-lock` 下
+   182 个图片/录像路径做 `Path.is_file()`；网络存储抖动时 stat 阻塞超过 HA Bootstrap stage 2
+   的 240s 上限，集成 setup 被 `CancelledError` 取消，17 个实体全部停在恢复态。
+
+修复：
+
+```
+health._async_refresh_device()（每 10 分钟）
+  ├─ POST /api/lapp/device/status/get  ← 主源，个人版不受 10026 限制
+  │     signal=88       → signal_pct（WiFi 信号强度 %）
+  │     battryStatus=62 → 仅在 multiPower 无主电池值时兜底电量
+  └─ POST /api/lapp/device/info        ← 降级为 ssid / netType / localAddress 补充
+        10026 失败不再误判门锁离线，也不再写 last_error
+
+coordinator.async_load_state()
+  └─ 媒体迁移/URL 重签/回填放进 _async_restore_media_urls()，
+     受 STARTUP_IO_TIMEOUT_S = 8s 的 asyncio.timeout 保护；
+     超时仅告警并跳过本次重签，纯内存状态照常上线，后续轮询补齐。
+```
+
+- 实测（2027-01-01）：`status/get` 返回 `signal=88`、`battryStatus=62`（与集成电量 62% 一致），
+  同账号 `device/info` 仍返回 10026。
+- 相关改动：`api.py` 新增 `async_get_device_status()`；`sensor.py` 的 `source` 属性改为
+  `/api/lapp/device/status/get → signal`；`const.py` 新增 `STARTUP_IO_TIMEOUT_S = 8`。
+- 全部为只读设备状态查询，不涉及任何云视频取流；不新增命令行参数或配置项。
+
 ---
 
 ## 7. 服务一览

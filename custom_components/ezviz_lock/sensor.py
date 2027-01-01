@@ -372,7 +372,7 @@ class WifiSignalSensor(_HealthSensor):
             "local_address": health.local_address,
             "online": health.online,
             "last_update": health.last_update,
-            "source": "萤石开放平台 /api/lapp/device/info → signal",
+            "source": "萤石开放平台 /api/lapp/device/status/get → signal",
         }
 
 

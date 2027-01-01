@@ -11,7 +11,7 @@ from __future__ import annotations
 
 DOMAIN = "ezviz_lock"
 NAME = "EZVIZ Lock"
-VERSION = "2.0.6"
+VERSION = "2.0.7"
 
 # ---- 配置键 ----
 CONF_APP_KEY = "app_key"
@@ -262,6 +262,11 @@ SERVICE_PEEK = "peek"
 # ---- 启动保护 ----
 # 首次取数硬超时：卡住会连带 bootstrap 一起等，前端页面就打不开
 FIRST_REFRESH_TIMEOUT_S = 90
+# 启动期媒体 URL 重签/回填的硬超时：/media 若挂在抖动的网络存储上，
+# 全量 Path.is_file() 会阻塞数分钟并触发 HA Bootstrap stage 2 的 240s 超时，
+# 导致整个集成 setup 被取消、所有实体 unavailable。超时只跳过本次重签，
+# 纯内存状态照常上线，后续轮询/后台任务会补齐。
+STARTUP_IO_TIMEOUT_S = 8
 
 # ---- 存储键 ----
 STORAGE_KEY = f"{DOMAIN}.state"
