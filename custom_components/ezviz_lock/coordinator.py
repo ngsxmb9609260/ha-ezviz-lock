@@ -89,6 +89,7 @@ from .const import (
     DOOR_CLOSE_TYPE,
     DOOR_INSIDE_TYPE,
     DOORLOCK_SUBDIR,
+    DEVICE_MODEL,
     DOMAIN,
     EVENT_DOOR_OPENED,
     EVENT_LOITER_DETECTED,
@@ -438,7 +439,7 @@ class EzvizLockCoordinator(DataUpdateCoordinator[LockData]):
             "loiter_fallback": 0,      # 徘徊告警回退开放平台次数
             "alarm_fallback": 0,       # 告警兜底回退开放平台次数
         }
-        # 健康度 device/info 降频到 10 分钟（原来每 20s 一次，独占 4320 次/天）
+        # 健康度状态探测降频到 10 分钟（v2.0.8 仅查 status/get，不再调 device/info）
         self._last_device_info_probe = 0.0
         self._device_probe_interval_s = 600.0
 
@@ -860,6 +861,21 @@ class EzvizLockCoordinator(DataUpdateCoordinator[LockData]):
             _LOGGER.debug("keylock/open/list 拉取失败（今天的开门由 App 消息通道兜底）：%s", err)
             return []
 
+    def _resolve_device_name(self) -> str:
+        """从配置条目 title 还原设备显示名，不请求任何云端接口。
+
+        标准 title 形如「Y3000FVX Plus(BW4390687) (BW4390687)」，去掉尾部的
+        「(序列号)」即得到设备名；老条目或格式异常时回退型号 + 序列号。
+        """
+        serial = self.client.device_serial
+        title = (getattr(self.entry, "title", "") or "").strip()
+        suffix = f"({serial})"
+        if title.endswith(suffix):
+            name = title[: -len(suffix)].strip()
+            if name and name.upper() != serial.upper():
+                return name
+        return f"{DEVICE_MODEL}({serial})"
+
     async def _async_update_data(self) -> LockData:
         _t0 = time.perf_counter()
         _ph = {}
@@ -889,17 +905,12 @@ class EzvizLockCoordinator(DataUpdateCoordinator[LockData]):
             except Exception:  # noqa: BLE001
                 _LOGGER.exception("云封面回溯排队失败")
 
-        try:
-            # 设备名只需取一次；设备信息探测（在线/WiFi/信号）本身由 health 负责，
-            # 那里已降到 10 分钟一次。这里只在首次补个名字。
-            if self._device_name is None:
-                try:
-                    info = await self.client.async_get_device_info()
-                    self._device_name = info.get("deviceName") or info.get("name")
-                except EzvizApiError as err:
-                    _LOGGER.debug("获取设备信息失败（不影响主流程）：%s", err)
-                _mark("设备信息")
+        # 设备名从配置条目 title 解析（v2.0.8：个人版 device/info 恒回 10026，不再调用）
+        if self._device_name is None:
+            self._device_name = self._resolve_device_name()
+            _mark("设备名")
 
+        try:
             # 今日 00:00（本地时区）作为统计起点；再往前多看 6 小时，
             # 覆盖「昨天深夜开门、今天凌晨才关门」这类跨天配对。
             today_start = dt_util.start_of_local_day()

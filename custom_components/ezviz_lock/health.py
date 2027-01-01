@@ -12,8 +12,8 @@
 - 成员  ``POST /api/lapp/keylock/user/list``
         返回每个成员的人脸 / 掌静脉 / 指纹 / 密码 / 门卡数量，可用于变更比对
 - 在线与信号  ``POST /api/lapp/device/status/get`` 的 ``signal``（0-100 百分比，
-  个人版不受 10026 限制）/ ``battryStatus``；``POST /api/lapp/device/info``
-  的 ``status`` / ``signal`` / ``ssid`` / ``localAddress`` 作为补充
+  个人版不受 10026 限制）/ ``battryStatus``。v2.0.8 起不再调用 ``device/info``
+  （个人版恒回 10026）；``ssid`` / ``localAddress`` 保留历史持久化值。
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def _as_int(value: Any, default: int = 0) -> int:
 
 
 def _signal_pct(raw: Any) -> int | None:
-    """device/info 的 signal 形如 "68%"，个别固件直接给数字。"""
+    """status/get 的 signal 是 0-100 整数；兼容字符串 "68%"。"""
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
@@ -211,7 +211,7 @@ class HealthMonitor:
         self._baseline_saved = False
         self._last_battery = 0.0
         self._last_members = 0.0
-        # v1.8.0：device/info 从每轮降到 10 分钟一次（省约 4260 次/天）
+        # v1.8.0：设备状态探测从每轮降到 10 分钟一次（v2.0.8 仅查 status/get）
         self._last_device = 0.0
         # v1.9.8：拉流脚本状态快照（云端回放/取流健康）
         self._pull_dir = Path(getattr(hass.config, "config_dir", "/config")) / PULL_STATUS_DIR
@@ -226,7 +226,7 @@ class HealthMonitor:
         self.data.members = [MemberInfo.from_dict(m) for m in members if isinstance(m, dict)]
         self.data.member_changes = list(raw.get("changes") or [])[:MAX_CHANGE_HISTORY]
         self.data.last_member_change = raw.get("last_change")
-        # 门锁的本地 IP：device/info 在套餐到期后拿不到（10026），
+        # 门锁的本地 IP：v2.0.8 起不再调 device/info，全靠这里恢复历史值；
         # 不恢复的话局域网被动探活会因为 target_ip 为空把 ARP 帧全丢掉。
         self.data.local_address = raw.get("local_address") or None
         # 只有存过名单才允许比对，否则首次启动会把「全部成员」误报成新增
@@ -273,55 +273,31 @@ class HealthMonitor:
 
     # ---------------------------------------------------------------- 设备信息
     async def _async_refresh_device(self) -> None:
-        """信号强度主源为 status/get，device/info 降级为 SSID / 本地 IP 补充。
+        """信号强度与在线心跳都来自 status/get（v2.0.8 删除 device/info 定时调用）。
 
-        个人版 AppKey 下 device/info 返回 10026（设备数量超出个人版限制），
-        而 /api/lapp/device/status/get 实测可用并返回 signal=88、battryStatus=62。
-        两者分别 try，任何一路失败都不影响另一路，也不武断判「门锁离线」。
+        个人版 AppKey 下 device/info 恒回 10026（设备数量超出个人版限制），
+        每天多打 144 次无效请求却拿不到 ssid / localAddress。status/get 实测可用
+        并返回 signal=88、battryStatus=62。失败时保持上次的 online / signal_pct，
+        只记 last_error，绝不因一次云端抖动武断判「门锁离线」。
         """
-        status: dict[str, Any] | None = None
         try:
             status = await self._client.async_get_device_status()
         except (EzvizApiError, TimeoutError) as err:
+            self.data.last_error = f"设备状态获取失败：{err}"
             _LOGGER.debug("健康度：设备状态获取失败 %s", err)
+            return
         except Exception as err:  # noqa: BLE001 - 探测层绝不外抛
+            self.data.last_error = f"设备状态异常：{err}"
             _LOGGER.debug("健康度：设备状态异常 %s", err)
+            return
 
-        info: dict[str, Any] | None = None
-        try:
-            info = await self._client.async_get_device_info()
-        except (EzvizApiError, TimeoutError) as err:
-            _LOGGER.debug("健康度：设备信息获取失败 %s", err)
-        except Exception as err:  # noqa: BLE001 - 探测层绝不外抛
-            _LOGGER.debug("健康度：设备信息异常 %s", err)
-
-        if status is not None:
-            self.data.last_error = None
-            self.data.online = True
-            self.data.signal_pct = _signal_pct(status.get("signal"))
-            # battryStatus 仅作电量兜底：multiPower 主源有效时不覆盖
-            battry = _signal_pct(status.get("battryStatus"))
-            if battry is not None and self.data.battery_pct is None:
-                self.data.battery_pct = battry
-        elif info is not None:
-            # status/get 不可用时退回 device/info（老账号/企业版仍可拿到 signal）
-            self.data.last_error = None
-            self.data.online = str(info.get("status")) == "1"
-            self.data.signal_pct = _signal_pct(info.get("signal"))
-        else:
-            # 两路都失败时保持上一次的 online / signal_pct，只记错误供排查
-            self.data.last_error = "设备状态与设备信息均获取失败"
-
-        if info is not None:
-            self.data.net_type = info.get("netType")
-            self.data.ssid = info.get("ssid")
-            old_addr = self.data.local_address
-            new_addr = info.get("localAddress")
-            if new_addr:
-                self.data.local_address = new_addr
-            if self.data.local_address != old_addr:
-                # 记住本地 IP：后续 device/info 失联时局域网被动探活仍能用它
-                await self._async_save()
+        self.data.last_error = None
+        self.data.online = True
+        self.data.signal_pct = _signal_pct(status.get("signal"))
+        # battryStatus 仅作电量兜底：multiPower 主源有效时不覆盖
+        battry = _signal_pct(status.get("battryStatus"))
+        if battry is not None and self.data.battery_pct is None:
+            self.data.battery_pct = battry
         await self._async_handle_online_notify()
 
     # ---------------------------------------------------------------- 本地 SD 取流健康
@@ -343,7 +319,7 @@ class HealthMonitor:
         if current == "off":
             signal = f"{self.data.signal_pct}%" if self.data.signal_pct is not None else "未知"
             msg = (
-                f"门锁与萤石云的心跳断了（device/info status=0，每 10 分钟查一次）。"
+                f"门锁与萤石云的状态查询异常（status/get 每 10 分钟查一次）。"
                 f"断前信号 {signal}，SSID {self.data.ssid or '未知'}。"
                 "离线期间开门记录 / 抓拍 / 录像都不会上报，恢复后会自动补拉。"
             )

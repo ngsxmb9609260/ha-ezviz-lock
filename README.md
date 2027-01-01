@@ -497,6 +497,22 @@ coordinator.async_load_state()
   `/api/lapp/device/status/get → signal`；`const.py` 新增 `STARTUP_IO_TIMEOUT_S = 8`。
 - 全部为只读设备状态查询，不涉及任何云视频取流；不新增命令行参数或配置项。
 
+### 6.11 v2.0.8：彻底移除 device/info 常规定时调用
+
+`device/info` 在个人版 AppKey 下恒回 `10026`，v2.0.7 仍每 10 分钟多打一次无效请求
+（~144 次/天）。本版把它从运行期链路清掉：
+
+| 文件 | 改动 |
+|---|---|
+| `health.py` | `_async_refresh_device()` 只调 `status/get`；失败时保持上次 `online` / `signal_pct` 并记 `last_error`；`ssid` / `localAddress` 保留历史持久化值（局域网被动探活照常工作） |
+| `config_flow.py` | 添加/重新配置时改用 `status/get` 校验凭据与设备归属（实测错误码：`10030` 密钥不匹配 → `invalid_auth`，`20002` 设备不存在 / `20018` 不拥有 → `device_not_owned`）；设备名用 `DEVICE_MODEL + 序列号` |
+| `const.py` | `CODE_DEVICE_NOT_OWNED` 补 `20002`；新增 `DEVICE_MODEL = "Y3000FVX Plus"`；版本 → `2.0.8` |
+| `coordinator.py` | 设备显示名从 `ConfigEntry.title` 还原（如 `Y3000FVX Plus(BW4390687) (BW4390687)` → `Y3000FVX Plus(BW4390687)`），不再请求云端 |
+| `binary_sensor.py` / `pull_health.py` / `www/door-lock-view.js` | 同步修正仍把在线心跳归于 `device/info` 的注释与文案 |
+
+- `api.py` 保留 `async_get_device_info()` 作为通用封装，但运行期无任何调用点。
+- 仍然**全部是只读状态查询，不唤醒门锁、不涉及云取流**；常规定时云请求从 288 次/天降回 144 次/天。
+
 ---
 
 ## 7. 服务一览

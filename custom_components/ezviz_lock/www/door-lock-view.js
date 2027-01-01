@@ -815,7 +815,7 @@ class EzvizDoorLockPanel extends HTMLElement {
 
     // 云端通道：设备与萤石云的心跳（10 分钟一查，慢但抗抖动）。
     // 心跳通 ≠ 云端视频拉得下来：13-15 号回放通道只回 512x288 提示流的那三天，
-    // device/info 的 status 一直是 1。视频是否正常看 pull_* 属性（拉流脚本状态快照）。
+    // status/get 一直是通的。视频是否正常看 pull_* 属性（拉流脚本状态快照）。
     const bnr = this.shadowRoot.getElementById("vbanner");
     let bannerText = "";
     let bannerCls = "";

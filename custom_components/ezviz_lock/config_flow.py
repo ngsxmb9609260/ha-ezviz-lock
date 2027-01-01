@@ -27,6 +27,7 @@ from .const import (
     CONF_SNAPSHOT_RETENTION,
     CONF_USER_ALIASES,
     DEFAULT_AUTO_DOWNLOAD_CLIP,
+    DEVICE_MODEL,
     DEFAULT_CAPTURE_ON_EVENT,
     DEFAULT_CHANNEL_NO,
     DEFAULT_MERGE_WINDOW,
@@ -80,17 +81,19 @@ class EzvizLockConfigFlow(ConfigFlow, domain=DOMAIN):
                 user_input.get(CONF_REGION_HOST, DEFAULT_REGION_HOST),
             )
 
+            # v2.0.8：个人版 device/info 恒回 10026，改用 status/get 校验凭据与设备归属
+            # （实测返回码：10002 token 异常、10030 密钥不匹配、20002 设备不存在、20018 不拥有）
             try:
-                info = await client.async_get_device_info()
+                await client.async_get_device_status()
             except EzvizAuthError:
                 errors["base"] = "invalid_auth"
             except EzvizPermissionError:
                 errors["base"] = "device_not_owned"
             except EzvizApiError as err:
                 _LOGGER.warning("校验连接失败：%s", err)
-                errors["base"] = "cannot_connect"
+                errors["base"] = "invalid_auth" if "10030" in str(err) else "cannot_connect"
             else:
-                device_name = info.get("deviceName") or info.get("name") or user_input[CONF_DEVICE_SERIAL]
+                device_name = f"{DEVICE_MODEL}({user_input[CONF_DEVICE_SERIAL]})"
                 # 探测开门记录接口是否已开通白名单（失败不作为阻断条件，给出提示）
                 warn_key: str | None = None
                 try:
@@ -130,8 +133,9 @@ class EzvizLockConfigFlow(ConfigFlow, domain=DOMAIN):
         """开门记录接口权限不足时的二次确认页。"""
         if user_input is not None:
             data = self.context.get("pending_data") or {}
+            serial = data.get(CONF_DEVICE_SERIAL, "lock")
             return self.async_create_entry(
-                title=f"EZVIZ Lock ({data.get(CONF_DEVICE_SERIAL, 'lock')})",
+                title=f"{DEVICE_MODEL}({serial}) ({serial})",
                 data=data,
             )
         return self.async_show_form(step_id="confirm", data_schema=vol.Schema({}))

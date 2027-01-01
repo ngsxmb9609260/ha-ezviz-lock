@@ -11,7 +11,9 @@ from __future__ import annotations
 
 DOMAIN = "ezviz_lock"
 NAME = "EZVIZ Lock"
-VERSION = "2.0.7"
+VERSION = "2.0.8"
+# 本集成专用于该型号的电池门锁；个人版 device/info 恒回 10026，设备显示名由此与序列号拼出
+DEVICE_MODEL = "Y3000FVX Plus"
 
 # ---- 配置键 ----
 CONF_APP_KEY = "app_key"
@@ -211,8 +213,8 @@ EVENT_MEMBERS_CHANGED = f"{DOMAIN}_members_changed"
 # 两者都靠 time.monotonic() 节流，与 scan_interval（默认 20 秒）解耦。
 BATTERY_POLL_INTERVAL_S = 600
 MEMBERS_POLL_INTERVAL_S = 1800
-# v1.8.0：device/info（在线/WiFi信号/本地IP）原来是每轮 20s 一次、独占 4320 次/天，
-# 是开放平台调用大头。电池门锁状态变化慢，降到 10 分钟一次足够，省约 4260 次/天。
+# v1.8.0：设备信息探测原来是每轮 20s 一次、独占 4320 次/天；降到 10 分钟一次。
+# v2.0.8：个人版 device/info 恒回 10026，常规定时调用已删除，现仅查 status/get。
 DEVICE_POLL_INTERVAL_S = 600
 
 # ---- 局域网被动探活（lan_watch）----
@@ -223,9 +225,9 @@ LAN_WATCH_GRACE_S = 240
 LAN_WATCH_SCAN_S = 10  # 实体自身轮询间隔，决定状态翻转的发现延迟
 
 # ---- 云端回放/取流健康（拉流脚本的状态快照，见 scripts/ezviz_pull_status.py）----
-# 「云在」只看 device/info 的 status（设备↔云心跳）；回放通道坏了（只回 512x288 提示流）
-# 时它仍然在线。所以视频是否拉得下来由真正去取流的脚本每轮写一份状态 JSON，
-# 集成读它来显示「云通·视频断」并在异常时通知。
+# 「云在」只看 /api/lapp/device/status/get 是否可用（v2.0.8 起不再调 device/info）；
+# 回放通道坏了（只回 512x288 提示流）时它仍然在线。所以视频是否拉得下来由真正去取流
+# 的脚本每轮写一份状态 JSON，集成读它来显示「云通·视频断」并在异常时通知。
 PULL_STATUS_DIR = "logs"                 # <config_dir>/logs/ezviz_pull_sd.json + _cloud.json
 PULL_STATUS_POLL_S = 60                  # 读状态文件的节流（秒）
 # 通知：云断 / 云通但回放异常（HA 持久通知 + 自动发现所有手机 App 推送服务）
@@ -276,7 +278,7 @@ STORAGE_VERSION = 1
 CODE_OK = "200"
 CODE_TOKEN_EXPIRED = {"10002"}          # accessToken 异常或过期 -> 重新取 token
 CODE_APP_KEY_INVALID = {"10005"}        # appKey 被冻结 / 不存在
-CODE_DEVICE_NOT_OWNED = {"20018"}       # 该用户不拥有该设备
+CODE_DEVICE_NOT_OWNED = {"20018", "20002"}  # 不拥有该设备 / 设备不存在
 CODE_NO_PERMISSION = {"10030", "20009"} # 无权限 / 未开通白名单
 
 # ---- App 账号「统一消息列表」第三通道（2026-11-18 实测建立）----
