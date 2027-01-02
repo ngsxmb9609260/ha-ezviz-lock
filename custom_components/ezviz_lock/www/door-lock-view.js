@@ -783,11 +783,15 @@ class EzvizDoorLockPanel extends HTMLElement {
       .catch((err) => notify(`删除失败：${(err && err.message) || err}`));
   }
 
-  // 健康度条：按 entity_id 后缀查找，实体被改名也不会失联
+  // 健康度条：按 entity_id 后缀查找，实体被改名也不会失联；
+  // 优先匹配本门锁（BW4390687），避免 _wifi_signal 等通用后缀先撞到别的设备（如 PZEM 电表）
   _findState(hass, suffix) {
     const h = hass || this._hass;
     if (!h || !h.states) return null;
-    const id = Object.keys(h.states).find((k) => k.endsWith(suffix));
+    const keys = Object.keys(h.states);
+    const lock = keys.find((k) => k.toLowerCase().includes("bw4390687") && k.endsWith(suffix));
+    if (lock) return h.states[lock];
+    const id = keys.find((k) => k.endsWith(suffix));
     return id ? h.states[id] : null;
   }
 
